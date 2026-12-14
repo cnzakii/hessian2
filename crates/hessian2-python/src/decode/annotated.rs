@@ -267,7 +267,7 @@ impl<'py> Decoder<'_, 'py> {
             }
         }
         let member = enum_member(self.py, entry, name)?;
-        self.refs[slot].0 = Some(member.clone());
+        self.refs[slot].0 = Some(member.clone().unbind());
         Ok(member)
     }
 
@@ -356,7 +356,7 @@ impl<'py> Decoder<'_, 'py> {
                 .map_err(|error| set_error(py, error))?
                 .into_any(),
         };
-        self.refs[slot].0 = Some(value.clone());
+        self.refs[slot].0 = Some(value.clone().unbind());
         Ok(value)
     }
 
@@ -394,7 +394,7 @@ impl<'py> Decoder<'_, 'py> {
         }
         self.depth -= 1;
         let tuple = PyTuple::new(self.py, values)?.into_any();
-        self.refs[slot].0 = Some(tuple.clone());
+        self.refs[slot].0 = Some(tuple.clone().unbind());
         Ok(tuple)
     }
 

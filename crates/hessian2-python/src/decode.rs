@@ -148,8 +148,9 @@ pub struct Decoder<'a, 'py> {
     registry: &'a Registry,
     unknown: Unknown,
     max_depth: usize,
-    /// Values numbered for back-references.
-    refs: Vec<Numbered<Bound<'py, PyAny>>>,
+    /// Values numbered for back-references, unbound so that a [`Reader`]
+    /// carries them from one value to the next without touching each.
+    refs: Vec<Numbered<Py<PyAny>>>,
     plans: Plans,
     /// The codec, whose `_declared` method makes entries for classes
     /// declared with `hessian2.java_class` but not registered.
@@ -384,11 +385,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
         Self {
             reader: Reader::resume(input, saved.reader),
             plans: saved.plans,
-            refs: saved
-                .refs
-                .into_iter()
-                .map(|(value, decoded)| (value.map(|value| value.into_bound(py)), decoded))
-                .collect(),
+            refs: saved.refs,
             expected: saved.expected,
             ..Self::new(py, input, registry, unknown, max_depth, codec)
         }
@@ -399,11 +396,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
         Saved {
             reader: self.reader.into_state(),
             plans: self.plans,
-            refs: self
-                .refs
-                .into_iter()
-                .map(|(value, decoded)| (value.map(Bound::unbind), decoded))
-                .collect(),
+            refs: self.refs,
             expected: self.expected,
         }
     }
@@ -480,7 +473,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
     /// Numbers a value for back-references, decoded as `decoded`, and
     /// returns its number.
     fn number(&mut self, value: Option<Bound<'py, PyAny>>, decoded: Option<Type>) -> usize {
-        self.refs.push((value, decoded));
+        self.refs.push((value.map(Bound::unbind), decoded));
         self.refs.len() - 1
     }
 
@@ -488,7 +481,8 @@ impl<'a, 'py> Decoder<'a, 'py> {
     fn reference(&self, index: usize) -> PyResult<Bound<'py, PyAny>> {
         self.refs[index]
             .0
-            .clone()
+            .as_ref()
+            .map(|value| value.bind(self.py).clone())
             .ok_or_else(|| DecodeError::new_err("reference to a value that is still being decoded"))
     }
 
@@ -907,7 +901,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             .tuple_new
             .bind(py)
             .call1((entry.ty.bind(py), PyTuple::new(py, items)?))?;
-        self.refs[slot].0 = Some(value.clone());
+        self.refs[slot].0 = Some(value.clone().unbind());
         Ok(value)
     }
 
@@ -930,7 +924,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             }
         }
         let value = build(self.py, values)?;
-        self.refs[slot].0 = Some(value.clone());
+        self.refs[slot].0 = Some(value.clone().unbind());
         Ok(value)
     }
 
@@ -973,7 +967,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             .bind(py)
             .call1((fields,))
             .map_err(|error| decode_user_error(py, error))?;
-        self.refs[slot].0 = Some(value.clone());
+        self.refs[slot].0 = Some(value.clone().unbind());
         Ok(value)
     }
 
