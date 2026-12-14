@@ -4,6 +4,11 @@ User-visible changes to hessian2 are recorded here.
 
 ## Unreleased
 
+### Fixed
+
+- Python: `Reader.load` no longer revisits every earlier object in the stream,
+  so reading a long stream of objects stays linear.
+
 ## [0.3.0] - 2026-12-14
 
 ### Fixed

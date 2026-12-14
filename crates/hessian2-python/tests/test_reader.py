@@ -199,7 +199,7 @@ def test_reader_load_time_stays_linear_in_the_streams_class_definitions():
             [HessianObject(f"reader.C{i}", {"a": i}) for i in range(count)]
         )
         best = float("inf")
-        for _ in range(3):
+        for _ in range(5):
             reader = Codec(unknown_class="hessian_object").reader(data)
             started = time.perf_counter()
             last = [reader.load() for _ in range(count)][-1]
@@ -209,14 +209,14 @@ def test_reader_load_time_stays_linear_in_the_streams_class_definitions():
 
     gc.disable()
     try:
-        small, large = load_all(25_000), load_all(100_000)
+        small, large = load_all(10_000), load_all(100_000)
     finally:
         gc.enable()
 
     # A complexity bound, not a benchmark, and relative so that a slow runner
-    # passes: four times the definitions take about four times as long, and
-    # rebuilding per-class state for every earlier definition about sixteen.
-    assert large < 8 * small
+    # passes: ten times the definitions take about ten times as long, and
+    # rebuilding per-class state for every earlier definition about a hundred.
+    assert large < 30 * small
 
 
 def test_reader_checks_a_back_reference_against_a_later_loads_annotation():
