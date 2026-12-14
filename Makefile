@@ -22,7 +22,9 @@ test-python:
 # Set JAVA_HOME to a JDK 17+; live peers run only in the opt-in test targets.
 JAVA_BIN := $(if $(JAVA_HOME),$(JAVA_HOME)/bin/,)
 JAVA_DIR := interop/java
-MAVEN := https://repo1.maven.org/maven2
+# Google's mirror of Maven Central, which does not throttle shared CI runners
+# as repo1 does; jars.sha256 verifies whatever is fetched.
+MAVEN ?= https://maven-central.storage-download.googleapis.com/maven2
 
 .PHONY: interop-java fixtures-java
 
