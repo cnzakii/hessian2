@@ -504,3 +504,26 @@ def test_a_locally_declared_field_shows_its_own_annotation() -> None:
     assert obj.fields["count"] == Typed(7, hessian2.Long)
     assert obj.fields["count"].type is hessian2.Long
     assert hessian2.dumps(obj) == hessian2.dumps(LocalCounter(7))
+
+
+def test_as_object_reads_a_snapshot_of_a_converters_dict():
+    class Key(str):
+        __slots__ = ()
+
+        def __hash__(self) -> int:
+            # Setting the field in the object's dict hashes the key.
+            fields.pop("b", None)
+            return str.__hash__(self)
+
+    class Shape:
+        pass
+
+    fields: dict[str, int] = {}
+    fields[Key("a")] = 1
+    fields["b"] = 2
+    codec = Codec()
+    codec.register(
+        Converter(Shape, to_fields=lambda _: fields, from_fields=dict), name="Shape"
+    )
+
+    assert codec.as_object(Shape()).fields == {"a": 1, "b": 2}

@@ -265,3 +265,71 @@ def test_concurrent_replacement_does_not_change_an_inflight_decode():
         assert result.result(timeout=5) == [Original(1), Original(2)]
 
     assert codec.loads_many(wire) == [Replacement(1), Replacement(2)]
+
+
+class Mutable:
+    def __init__(self) -> None:
+        self.a = 0
+
+
+@pytest.mark.parametrize("source", ["hessian_object", "converter"])
+def test_encoding_a_dict_another_thread_changes_writes_a_snapshot(source) -> None:
+    # Encoding iterates the caller's dict: a HessianObject's fields, or what
+    # a converter returns, such as an instance's __dict__.
+    codec = Codec(unknown_class="hessian_object")
+    codec.register(
+        Converter(Mutable, vars, lambda fields: fields), name="com.example.Mutable"
+    )
+    value = (
+        HessianObject("com.example.Map", {"a": 0})
+        if source == "hessian_object"
+        else Mutable()
+    )
+    fields = value.fields if source == "hessian_object" else vars(value)
+    stop = Event()
+
+    def churn() -> None:
+        key = 0
+        while not stop.is_set():
+            key += 1
+            fields[f"k{key % 16}"] = key
+            fields.pop(f"k{(key + 8) % 16}", None)
+
+    def encode() -> None:
+        try:
+            for _ in range(CYCLES * 5):
+                codec.dumps(value)
+        finally:
+            stop.set()
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(churn), pool.submit(encode)]
+        for future in futures:
+            future.result()
+
+
+def test_encoding_a_set_another_thread_changes_raises_encode_error() -> None:
+    items = set(range(64))
+    stop = Event()
+
+    def churn() -> None:
+        key = 64
+        while not stop.is_set():
+            items.add(key)
+            items.discard(key - 32)
+            key += 1
+
+    def encode() -> None:
+        try:
+            for _ in range(CYCLES * 5):
+                try:
+                    hessian2.dumps(items)
+                except hessian2.EncodeError as error:
+                    assert "set changed size while encoding" in str(error)
+        finally:
+            stop.set()
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(churn), pool.submit(encode)]
+        for future in futures:
+            future.result()

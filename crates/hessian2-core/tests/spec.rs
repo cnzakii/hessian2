@@ -52,11 +52,11 @@ fn value(reader: &mut Reader<'_>) -> String {
         Token::Object { class } => {
             let def = reader.class(class).clone();
             let fields: Vec<_> = def
-                .fields
+                .fields()
                 .iter()
                 .map(|f| format!("{f}={}", value(reader)))
                 .collect();
-            format!("{}({})", def.name, fields.join(", "))
+            format!("{}({})", def.name(), fields.join(", "))
         }
         Token::Ref(n) => format!("@{n}"),
     }

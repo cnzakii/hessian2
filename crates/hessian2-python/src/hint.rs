@@ -47,7 +47,8 @@ pub enum Hint {
     Map(Option<Box<Hint>>, Option<Box<Hint>>),
     /// The values of a dict, by string key, as a `TypedDict` declares them.
     Keys(HashMap<String, Hint>),
-    /// The first member that applies to the value.
+    /// The first member that applies to the value; for a `datetime`, the
+    /// first that takes one as aware or naive as it is.
     Union(Vec<Hint>),
 }
 
@@ -69,6 +70,16 @@ fn mix(h: u64, n: u64) -> u64 {
 }
 
 impl Hint {
+    /// Returns whether the `datetime`s a datetime hint writes are aware, or
+    /// `None` for another hint.
+    pub fn aware(&self) -> Option<bool> {
+        match self {
+            Self::Date | Self::Instant | Self::OffsetDateTime | Self::ZonedDateTime => Some(true),
+            Self::LocalDateTime => Some(false),
+            _ => None,
+        }
+    }
+
     /// Returns a hash of the hint's structure, never 0: equal hints have
     /// equal fingerprints, and different ones collide with chance 2^-63.
     pub fn fingerprint(&self) -> u64 {

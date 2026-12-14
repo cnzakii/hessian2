@@ -86,7 +86,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(reader.next_token().unwrap(), Token::Ref(map));
     assert!(reader.end().unwrap());
     assert_eq!(reader.next_token().unwrap(), Token::Object { class });
-    assert_eq!(reader.class(class).fields, ["child"]);
+    assert_eq!(reader.class(class).fields(), ["child"]);
     assert_eq!(reader.next_token().unwrap(), Token::Ref(object));
     assert_eq!(
         reader.next_token().unwrap(),

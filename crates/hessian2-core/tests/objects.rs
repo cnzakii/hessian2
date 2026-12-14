@@ -14,7 +14,7 @@ fn duplicate_inherited_field_slots_remain_distinct_in_the_core() {
         }
         let mut reader = Reader::new(writer.as_bytes());
         assert_eq!(reader.next_token().unwrap(), Token::Object { class: 0 });
-        assert_eq!(reader.class(0).fields, ["same", "same"]);
+        assert_eq!(reader.class(0).fields(), ["same", "same"]);
         for value in values {
             assert_eq!(
                 reader.next_token().unwrap(),
@@ -38,7 +38,7 @@ fn wide_beans_cross_field_count_and_output_buffer_boundaries() {
         writer.write_ref(0);
         let mut reader = Reader::new(writer.as_bytes());
         assert_eq!(reader.next_token().unwrap(), Token::Object { class: 0 });
-        assert_eq!(reader.class(0).fields, fields);
+        assert_eq!(reader.class(0).fields(), fields);
         for i in 0..count {
             assert_eq!(reader.next_token().unwrap(), Token::Int(i));
         }

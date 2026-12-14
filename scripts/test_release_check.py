@@ -34,7 +34,13 @@ def artifacts(tmp_path: Path) -> Path:
                 tmp_path / f"hessian2-0.1.0-{python}-{abi}-{tag}.whl", "w"
             ) as archive:
                 archive.writestr("hessian2-0.1.0.dist-info/METADATA", METADATA)
-                for name in ("__init__.py", "_core.pyi", "py.typed", "_core.so"):
+                for name in (
+                    "__init__.py",
+                    "_annotations.py",
+                    "_core.pyi",
+                    "py.typed",
+                    "_core.so",
+                ):
                     archive.writestr(f"hessian2/{name}", b"")
     with tarfile.open(tmp_path / "hessian2-0.1.0.tar.gz", "w:gz") as archive:
         member = tarfile.TarInfo("hessian2-0.1.0/PKG-INFO")

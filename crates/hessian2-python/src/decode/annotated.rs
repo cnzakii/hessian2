@@ -1,7 +1,6 @@
 //! Decoding by annotation: each value is checked against a [`Type`], and the
 //! classes the type names are built, as `loads(..., type=)` decodes.
 
-#[allow(clippy::wildcard_imports)]
 use super::*;
 
 impl<'py> Decoder<'_, 'py> {
@@ -63,20 +62,19 @@ impl<'py> Decoder<'_, 'py> {
 
     #[inline(never)]
     fn resolve(&mut self, annotation: &Py<PyAny>) -> PyResult<Bound<'py, TypeObject>> {
-        self.types.resolve(annotation)
+        self.resolved.resolve(annotation)
     }
 
     /// Returns the value a back-reference points to, if it fits `ty`.
     #[inline(never)]
     fn typed_reference(&mut self, index: usize, ty: &Type) -> PyResult<Bound<'py, PyAny>> {
         let value = self.reference(index)?;
-        if ty.holds(&value, &mut self.checked, &mut self.types) {
+        let decoded = self.refs[index].1.as_ref();
+        if ty.fits(&value, decoded, &mut self.resolved)? {
             return Ok(value);
         }
-        let got = format!(
-            "a back-reference to a {} that does not match",
-            type_name(&value)
-        );
+        let first = decoded.map_or_else(|| type_name(&value), |first| first.describe(self.py));
+        let got = format!("a back-reference to a value first decoded as {first}");
         Err(mismatch(self.py, ty, &got))
     }
 
@@ -133,12 +131,12 @@ impl<'py> Decoder<'_, 'py> {
         for (expected, fields) in ty.classes() {
             let expected = expected.bind(py);
             match self.expected_entry(expected)? {
-                Some(entry) if entry.get().name == self.reader.class(class).name => {
+                Some(entry) if entry.get().name == self.reader.class(class).name() => {
                     let value = self.object(class, As::Entry(&entry), fields)?;
                     // A converter's from_fields may return anything; the
                     // annotation still decides what fits here.
                     if matches!(entry.get().kind, Kind::Converter { .. })
-                        && !typed::instance_holds(expected, fields, &value, &mut self.types)
+                        && !typed::accepts(expected, &value)
                     {
                         return Err(converted_mismatch(py, ty, &value, entry.get()));
                     }
@@ -162,7 +160,7 @@ impl<'py> Decoder<'_, 'py> {
         unnamed: Option<Bound<'py, PyType>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = self.py;
-        let name = &self.reader.class(class).name;
+        let name = self.reader.class(class).name();
         if let Some(entry) = self.registry.by_name.get(name) {
             let found = match &entry.get().kind {
                 Kind::Value(builtin) => builtin.decoded_type(py)?,
@@ -240,8 +238,8 @@ impl<'py> Decoder<'_, 'py> {
             Kind::Tuple { .. } => self.tuple_object(entry, Fill::Map, fields)?,
             Kind::Class { .. } => self.class_object(entry, Fill::Map, fields)?,
             _ => {
-                let value = self.converter_object(entry, None)?;
-                if !typed::instance_holds(&expected, fields, &value, &mut self.types) {
+                let value = self.converter_object(entry, None, fields)?;
+                if !typed::accepts(&expected, &value) {
                     return Err(converted_mismatch(py, ty, &value, entry));
                 }
                 value
@@ -255,19 +253,21 @@ impl<'py> Decoder<'_, 'py> {
     /// other keys, as Java's `EnumDeserializer.readMap` does
     /// (https://github.com/apache/dubbo-hessian-lite/blob/master/hessian-lite/src/main/java/com/alibaba/com/caucho/hessian/io/EnumDeserializer.java).
     fn enum_map(&mut self, entry: &Entry) -> PyResult<Bound<'py, PyAny>> {
-        let slot = self.refs.len();
-        self.refs.push(None);
+        let slot = self.number(None, None);
         let mut name = None;
         while !self.reader.end().map_err(decode_error)? {
             let key = self.plain_value()?;
             let value = self.plain_value()?;
-            if key.is_exact_instance_of::<PyString>() && key.cast::<PyString>()?.to_str()? == "name"
+            // A key with unpaired surrogates has no UTF-8 form, and is not "name".
+            if key
+                .cast_exact::<PyString>()
+                .is_ok_and(|key| key.to_str().is_ok_and(|key| key == "name"))
             {
                 name = Some(value);
             }
         }
         let member = enum_member(self.py, entry, name)?;
-        self.refs[slot] = Some(member.clone());
+        self.refs[slot].0 = Some(member.clone());
         Ok(member)
     }
 
@@ -307,15 +307,15 @@ impl<'py> Decoder<'_, 'py> {
     fn expected_entry(&mut self, ty: &Bound<'py, PyType>) -> PyResult<Option<Py<Entry>>> {
         let py = self.py;
         let key = ty.as_ptr() as usize;
-        if let Some(found) = self.expected.get(&key) {
+        if let Some((_, found)) = self.expected.get(&key) {
             return Ok(found.as_ref().map(|entry| entry.clone_ref(py)));
         }
         let found = match self.registry.by_type.get(&key) {
             Some(entry) => Some(entry.clone_ref(py)),
             None => declared_entry(self.codec, ty)?.map(Bound::unbind),
         };
-        self.expected
-            .insert(key, found.as_ref().map(|entry| entry.clone_ref(py)));
+        let entry = found.as_ref().map(|entry| entry.clone_ref(py));
+        self.expected.insert(key, (ty.clone().unbind(), entry));
         Ok(found)
     }
 
@@ -324,15 +324,16 @@ impl<'py> Decoder<'_, 'py> {
         &mut self,
         len: Option<usize>,
         items: Items,
-        item: &Type,
+        item: &Arc<Type>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.enter()?;
         let py = self.py;
         let list = PyList::empty(py);
-        let slot = self.refs.len();
         // A tuple or set exists only once its items are read.
-        self.refs
-            .push(matches!(items, Items::List).then(|| list.clone().into_any()));
+        let slot = self.number(
+            matches!(items, Items::List).then(|| list.clone().into_any()),
+            Some(Type::Items(items, item.clone())),
+        );
         let mut index = 0;
         while match len {
             Some(len) => index < len,
@@ -355,12 +356,16 @@ impl<'py> Decoder<'_, 'py> {
                 .map_err(|error| set_error(py, error))?
                 .into_any(),
         };
-        self.refs[slot] = Some(value.clone());
+        self.refs[slot].0 = Some(value.clone());
         Ok(value)
     }
 
     #[inline(never)]
-    fn fixed_tuple(&mut self, len: Option<usize>, types: &[Type]) -> PyResult<Bound<'py, PyAny>> {
+    fn fixed_tuple(
+        &mut self,
+        len: Option<usize>,
+        types: &Arc<[Type]>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let wrong = |got: &str| {
             DecodeError::new_err(format!(
                 "expected a tuple of {} items, got a list of {got}",
@@ -373,8 +378,7 @@ impl<'py> Decoder<'_, 'py> {
             return Err(wrong(&len.to_string()));
         }
         self.enter()?;
-        let slot = self.refs.len();
-        self.refs.push(None);
+        let slot = self.number(None, Some(Type::Tuple(types.clone())));
         let mut values = Vec::with_capacity(types.len());
         for (index, ty) in types.iter().enumerate() {
             if len.is_none() && self.reader.end().map_err(decode_error)? {
@@ -390,7 +394,7 @@ impl<'py> Decoder<'_, 'py> {
         }
         self.depth -= 1;
         let tuple = PyTuple::new(self.py, values)?.into_any();
-        self.refs[slot] = Some(tuple.clone());
+        self.refs[slot].0 = Some(tuple.clone());
         Ok(tuple)
     }
 
@@ -401,7 +405,12 @@ impl<'py> Decoder<'_, 'py> {
         self.enter()?;
         let py = self.py;
         let dict = PyDict::new(py);
-        self.refs.push(Some(dict.clone().into_any()));
+        let decoded = match ty {
+            Type::Map(key, value) => Some(Type::Map(key.clone(), value.clone())),
+            Type::Keys(keys) => Some(Type::Keys(keys.clone())),
+            _ => None,
+        };
+        self.number(Some(dict.clone().into_any()), decoded);
         while !self.reader.end().map_err(decode_error)? {
             let key = match ty {
                 Type::Map(key, _) if !matches!(**key, Type::Any) => self.typed(key)?,
@@ -416,10 +425,10 @@ impl<'py> Decoder<'_, 'py> {
             };
             let value_type = match ty {
                 Type::Map(_, value) => Some(&**value),
-                Type::Keys(keys, _) => key
+                Type::Keys(keys) => key
                     .cast::<PyString>()
                     .ok()
-                    .and_then(|key| keys.get(key.to_str().ok()?)),
+                    .and_then(|key| keys.types.get(key.to_str().ok()?)),
                 _ => None,
             };
             // A key a TypedDict does not declare keeps plain data, as a
@@ -435,8 +444,9 @@ impl<'py> Decoder<'_, 'py> {
             dict.set_item(&key, value)
                 .map_err(|error| key_error(py, &key, error))?;
         }
-        if let Type::Keys(_, required) = ty
-            && let Some(missing) = required
+        if let Type::Keys(keys) = ty
+            && let Some(missing) = keys
+                .required
                 .iter()
                 .find(|key| !dict.contains(key.as_str()).unwrap_or(false))
         {

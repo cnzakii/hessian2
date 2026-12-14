@@ -310,6 +310,77 @@ def test_back_references_must_fit_each_positions_annotation(annotation, message)
         hessian2.loads(data, type=annotation)
 
 
+@hessian2.java_class("com.example.Holder")
+@dataclasses.dataclass(eq=False)
+class Holder:
+    items: list[int]
+
+
+@hessian2.java_class("com.example.Lookup")
+@dataclasses.dataclass(eq=False)
+class Lookup:
+    entries: dict[str, int]
+
+
+def test_a_back_reference_to_a_list_must_expect_the_type_it_was_decoded_as():
+    outer: list[Any] = []
+    outer += [Holder(outer), "late"]
+
+    with pytest.raises(DecodeError, match=re.escape("first decoded as list[Holder")):
+        hessian2.loads(hessian2.dumps(outer), type=list[Holder | str])
+
+
+def test_a_back_reference_to_a_dict_must_expect_the_type_it_was_decoded_as():
+    outer: dict[str, Any] = {}
+    outer.update(a=Lookup(outer), b="late")
+
+    with pytest.raises(DecodeError, match=re.escape("got a back-reference")):
+        hessian2.loads(hessian2.dumps(outer), type=dict[str, Lookup | str])
+
+
+@hessian2.java_class("com.example.Employee")
+@dataclasses.dataclass(eq=False)
+class Employee:
+    colleagues: list[Employee]
+
+
+@hessian2.java_class("com.example.Department")
+@dataclasses.dataclass(eq=False)
+class Department:
+    employees: list[Employee]
+
+
+@hessian2.java_class("com.example.Bag")
+@dataclasses.dataclass(eq=False)
+class Bag:
+    items: list
+
+
+def test_a_back_reference_fits_the_same_type_or_one_with_any_items():
+    department = Department([])
+    department.employees.append(Employee(department.employees))
+
+    decoded = hessian2.loads(hessian2.dumps(department), type=Department)
+
+    assert decoded.employees[0].colleagues is decoded.employees
+    outer: list[Any] = []
+    outer.append(Bag(outer))
+    bags = hessian2.loads(hessian2.dumps(outer), type=list[Bag])
+    assert bags[0].items is bags
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="TypeAliasType is 3.12+")
+def test_a_recursive_alias_fits_a_back_reference_to_itself():
+    ns = {}
+    exec("type Json = dict[str, Json] | list[Json] | int", ns)
+    outer: list[Any] = [1]
+    outer.append(outer)
+
+    decoded = hessian2.loads(hessian2.dumps(outer), type=ns["Json"])
+
+    assert decoded[1] is decoded
+
+
 @pytest.mark.parametrize(
     ("value", "annotation", "args"),
     [(Failure("boom", 7), Failure, ("boom",)), (IOFailure("disk"), IOFailure, ())],
@@ -609,11 +680,13 @@ def test_generic_converter_results_keep_fitting_type_arguments(generic_converter
     assert same(codec.loads(data, type=box[str]), box("x"))
 
 
-def test_generic_converter_results_reject_mismatched_type_arguments(generic_converter):
-    codec, data, box = generic_converter
+def test_a_shared_generic_converter_result_keeps_identity(generic_converter):
+    codec, _, box = generic_converter
+    shared = box("x")
 
-    with pytest.raises(DecodeError, match=re.escape("from the converter")):
-        codec.loads(data, type=box[int])
+    decoded = codec.loads(codec.dumps([shared, shared]), type=list[box[str]])
+
+    assert decoded[0] is decoded[1]
 
 
 @hessian2.java_class("com.example.Node")
@@ -694,15 +767,18 @@ def test_recursive_annotations_reject_nested_objects_before_running_their_hooks(
         codec.loads(hessian2.dumps(value), type=annotation)
 
 
-def test_recursive_generic_back_references_keep_identity_when_contents_fit():
+def test_recursive_generic_back_references_keep_identity_under_one_type():
     codec = Codec()
     codec.register(Node)
     shared = node(5, node(6))
     data = hessian2.dumps((shared, node(1, shared)))
 
-    first, second = codec.loads(data, type=tuple[Any, Node[int]])
+    first, second = codec.loads(data, type=tuple[Node[int], Node[int]])
 
     assert second.next is first
+    # First decoded with no type arguments, its contents were never checked.
+    with pytest.raises(DecodeError, match=re.escape("first decoded as Node")):
+        codec.loads(data, type=tuple[Any, Node[int]])
 
 
 def test_recursive_generic_back_references_reject_mismatched_nested_contents():
@@ -713,6 +789,146 @@ def test_recursive_generic_back_references_reject_mismatched_nested_contents():
 
     with pytest.raises(DecodeError, match=re.escape("back-reference")):
         codec.loads(data, type=tuple[Any, Node[int]])
+
+
+@hessian2.java_class("com.example.Peer")
+@dataclasses.dataclass(eq=False)
+class Peer(Generic[T]):
+    value: T
+    peers: list[Peer[T]] = dataclasses.field(default_factory=list)
+
+
+def test_a_list_shared_inside_a_recursive_generic_fits_the_outer_annotation():
+    nodes = [Peer(1), Peer(2)]
+    for each in nodes:
+        each.peers = nodes
+
+    decoded = hessian2.loads(hessian2.dumps(nodes), type=list[Peer[int]])
+
+    assert decoded[0].peers is decoded
+    assert decoded[1].peers is decoded
+
+
+@hessian2.java_class("com.example.Parent")
+@dataclasses.dataclass(eq=False)
+class Parent(Generic[T]):
+    value: T
+    children: list[Child[T]]
+
+
+@hessian2.java_class("com.example.Child")
+@dataclasses.dataclass(eq=False)
+class Child(Generic[T]):
+    value: T
+    parent: Parent[T] | None
+
+
+def test_mutually_recursive_generics_share_values_across_roots():
+    parent = Parent(1, [])
+    child = Child(2, parent)
+    parent.children.append(child)
+    data = hessian2.dumps([child, parent])
+
+    first, second = hessian2.loads(data, type=tuple[Child[int], Parent[int]])
+
+    assert first.parent is second
+    assert second.children[0] is first
+    with pytest.raises(DecodeError, match=re.escape("first decoded as Parent")):
+        hessian2.loads(data, type=tuple[Child[int], Parent[str]])
+
+
+class Unit(TypedDict, total=False):
+    head: Staff | None
+    staff: list[Staff]
+    tasks: list[Task]
+
+
+class Staff(TypedDict, total=False):
+    unit: Unit | None
+    manager: Staff | None
+    tasks: list[Task]
+
+
+class Task(TypedDict, total=False):
+    owner: Staff | None
+    unit: Unit | None
+    members: list[Staff]
+
+
+def test_typed_dicts_that_refer_to_each_other_share_values():
+    boss: dict[str, Any] = {}
+    unit = {"head": boss, "staff": [{"manager": boss}]}
+
+    decoded = hessian2.loads(hessian2.dumps(unit), type=Unit)
+
+    assert decoded["staff"][0]["manager"] is decoded["head"]
+    with pytest.raises(DecodeError, match=re.escape("got a back-reference")):
+        hessian2.loads(hessian2.dumps((boss, boss)), type=tuple[Staff, Task])
+
+
+def test_a_back_reference_fits_a_union_written_in_another_order():
+    shared = [1, "a"]
+    data = hessian2.dumps((shared, shared))
+
+    first, second = hessian2.loads(data, type=tuple[list[int | str], list[str | int]])
+
+    assert second is first
+    with pytest.raises(DecodeError, match=re.escape("got a back-reference")):
+        hessian2.loads(data, type=tuple[list[int | str], list[int | bytes]])
+    # int | Long has two int members, which must not stand for str.
+    with pytest.raises(DecodeError, match=re.escape("got a back-reference")):
+        hessian2.loads(data, type=tuple[list[int | str], list[int | hessian2.Long]])
+
+
+Key = TypeVar("Key", int, str)
+
+
+@hessian2.java_class("com.example.Link")
+@dataclasses.dataclass(eq=False)
+class Link(Generic[Key]):
+    key: Key
+    prev: Link[Key] | None = None
+    next: Link[Key] | None = None
+
+
+def test_a_constrained_generic_refers_back_to_itself_decoded_as_the_bare_class():
+    first = Link(1)
+    first.next = Link(2, prev=first)
+
+    decoded = hessian2.loads(hessian2.dumps(first), type=Link)
+
+    assert decoded.next.prev is decoded
+
+
+def test_a_typed_dict_defined_in_a_function_means_what_its_scope_resolves():
+    def typed_dict() -> Any:
+        class Local(TypedDict):
+            x: Value  # noqa: F821, resolved where each holder is declared
+
+        return Local
+
+    def holder(local: Any, value: type, name: str) -> Any:
+        Value = value  # noqa: F841, seen by Local's annotation
+
+        @hessian2.java_class(name)
+        @dataclasses.dataclass(eq=False)
+        class Holder:
+            data: local
+
+        return Holder
+
+    local = typed_dict()
+    ints, strs = (
+        holder(local, int, "com.example.Ints"),
+        holder(local, str, "com.example.Strs"),
+    )
+    shared = {"x": 1}
+
+    assert same(hessian2.loads(hessian2.dumps(ints(shared)), type=ints).data, shared)
+    with pytest.raises(DecodeError, match=re.escape("got a back-reference")):
+        hessian2.loads(
+            hessian2.dumps((ints(shared), strs(shared))), type=tuple[ints, strs]
+        )
 
 
 @hessian2.java_class("com.example.TreeNode")
@@ -734,7 +950,7 @@ class Loop(Generic[T]):
 @pytest.mark.parametrize(
     "annotation", [TreeNode[int], TreeNode], ids=["generic", "unsubscripted"]
 )
-def test_a_child_can_reference_its_generic_parent_before_it_is_filled(annotation):
+def test_a_child_keeps_a_back_reference_to_its_generic_parent(annotation):
     root = TreeNode(1, None, [])
     root.children.append(TreeNode(2, root, []))
 
@@ -743,7 +959,7 @@ def test_a_child_can_reference_its_generic_parent_before_it_is_filled(annotation
     assert decoded.children[0].parent is decoded
 
 
-def test_a_deferred_generic_self_reference_keeps_identity_when_fields_fit():
+def test_a_generic_self_reference_keeps_identity_under_the_same_arguments():
     value = Loop(None, "x")
     value.back = value
 
@@ -753,13 +969,11 @@ def test_a_deferred_generic_self_reference_keeps_identity_when_fields_fit():
     assert same(decoded.value, "x")
 
 
-def test_a_deferred_generic_self_reference_rejects_fields_that_do_not_fit():
+def test_a_generic_self_reference_rejects_other_arguments():
     value = Loop(None, 7)
     value.back = value
 
-    with pytest.raises(
-        DecodeError, match=re.escape("back-reference to this Loop expects")
-    ):
+    with pytest.raises(DecodeError, match=re.escape("first decoded as Loop")):
         hessian2.loads(hessian2.dumps(value), type=Loop[int])
 
 
@@ -861,6 +1075,36 @@ def test_a_registered_value_enum_rejects_a_bare_value():
 
     with pytest.raises(DecodeError, match=re.escape("expected Level, got str")):
         codec.loads(codec.dumps("low"), type=Level)
+
+
+@hessian2.java_class("com.example.Crate")
+@dataclasses.dataclass(eq=False)
+class Crate(Generic[T]):
+    items: T
+
+
+@hessian2.java_class("com.example.SubCrate")
+@dataclasses.dataclass(eq=False)
+class SubCrate(Crate[T]):
+    pass
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="TypeAliasType is 3.12+")
+def test_a_union_of_generic_classes_refuses_a_value_with_other_arguments():
+    ns = {}
+    exec("type Tree = list[Tree] | int", ns)
+    tree = ns["Tree"]
+
+    @hessian2.java_class("com.example.Pair")
+    @dataclasses.dataclass(eq=False)
+    class Pair:
+        first: SubCrate[list[str]]
+        box: Crate[tree] | SubCrate[tree]
+
+    sub = SubCrate(["bad"])
+
+    with pytest.raises(DecodeError, match=re.escape("first decoded as SubCrate")):
+        hessian2.loads(hessian2.dumps(Pair(sub, sub)), type=Pair)
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="TypeAliasType is 3.12+")
@@ -1224,3 +1468,92 @@ def test_value_enum_decoding_runs_the_trusted_missing_hook():
             return cls.__members__.get(value.upper())
 
     assert hessian2.loads(hessian2.dumps("Read"), type=Mode) is Mode.READ
+
+
+def test_an_enum_map_ignores_keys_with_unpaired_surrogates():
+    data = hessian2.dumps({"\ud800": 1, "name": "RED"})
+
+    assert hessian2.loads(data, type=Color) is Color.RED
+
+
+@pytest.mark.parametrize(
+    "annotation", [[int], 42, (int, str)], ids=["list", "int", "tuple"]
+)
+def test_an_annotation_that_is_not_a_type_is_refused(annotation):
+    with pytest.raises(TypeError, match=re.escape("which is not a type")):
+        hessian2.loads(hessian2.dumps("x"), type=annotation)
+
+
+Base_ = TypeVar("Base_", bound="Address")
+
+
+@hessian2.java_class("com.example.Bounded")
+@dataclasses.dataclass
+class Bounded(Generic[Base_]):
+    item: Base_
+
+
+def test_a_type_variable_bound_written_as_a_string_means_any_value():
+    value = Bounded(7)
+
+    assert same(hessian2.loads(hessian2.dumps(value), type=Bounded), value)
+
+
+@hessian2.java_class("com.example.Shelf")
+@dataclasses.dataclass
+class Shelf:
+    box: Box[tuple[str, ...]]
+
+
+def test_a_generic_argument_may_be_a_java_array():
+    value = Shelf(Box(("a", "b")))
+
+    assert same(hessian2.loads(hessian2.dumps(value), type=Shelf), value)
+
+
+class IntPage(Page[int]):
+    extra: str
+
+
+def test_a_typed_dict_keeps_the_type_arguments_of_its_generic_base():
+    data = hessian2.dumps({"items": ["not an int"], "extra": "e"})
+
+    with pytest.raises(DecodeError, match=re.escape("expected int, got str")):
+        hessian2.loads(data, type=IntPage)
+    good = {"items": [1], "extra": "e"}
+    assert same(hessian2.loads(hessian2.dumps(good), type=IntPage), good)
+
+
+@hessian2.java_class("com.example.Pair")
+@dataclasses.dataclass
+class Pair(Generic[T]):
+    first: T
+    other: Box
+
+
+def test_an_unsubscripted_generic_field_takes_no_arguments_from_its_class():
+    value = Pair(1, Box("s"))
+
+    assert same(hessian2.loads(hessian2.dumps(value), type=Pair[int]), value)
+
+
+def test_literal_string_decodes_as_str():
+    with pytest.raises(DecodeError, match=re.escape("expected str")):
+        hessian2.loads(hessian2.dumps(1), type=typing.LiteralString)
+    assert hessian2.java_name(typing.LiteralString) == "java.lang.String"
+
+
+@hessian2.java_class("com.example.Node")
+@dataclasses.dataclass
+class SelfNode:
+    value: int
+    parent: typing.Self | None = None
+    limit: typing.Final = 3
+
+
+def test_self_and_bare_final_fields_take_any_value():
+    codec = hessian2.Codec()
+    codec.register(SelfNode)
+    value = SelfNode(1, SelfNode(0), limit=4)
+
+    assert same(codec.loads(codec.dumps(value), type=SelfNode), value)

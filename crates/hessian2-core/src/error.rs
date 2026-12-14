@@ -8,7 +8,8 @@ pub enum ErrorKind {
     UnexpectedEof,
     /// A byte that starts no value allowed at this position.
     UnexpectedTag(u8),
-    /// A length or count larger than the remaining input can hold.
+    /// A negative length or count, or one larger than the remaining input
+    /// can hold.
     InvalidLength,
     /// String bytes that are neither UTF-8 nor CESU-8, or that do not end on
     /// the declared UTF-16 length.
@@ -52,7 +53,9 @@ impl fmt::Display for Error {
         match self.kind {
             ErrorKind::UnexpectedEof => f.write_str("unexpected end of input"),
             ErrorKind::UnexpectedTag(tag) => write!(f, "unexpected tag 0x{tag:02x}"),
-            ErrorKind::InvalidLength => f.write_str("length exceeds the remaining input"),
+            ErrorKind::InvalidLength => {
+                f.write_str("length is negative or exceeds the remaining input")
+            }
             ErrorKind::InvalidString => f.write_str("invalid string data"),
             ErrorKind::UnknownClass => f.write_str("reference to an undefined class"),
             ErrorKind::UnknownType => f.write_str("reference to an undefined type"),

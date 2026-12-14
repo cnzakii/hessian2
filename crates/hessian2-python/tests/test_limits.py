@@ -7,7 +7,7 @@ import datetime as dt
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypedDict, TypeVar
 
 import hessian2
 import pytest
@@ -263,3 +263,20 @@ def test_typed_container_decoding_accepts_exactly_max_depth(annotation):
 def test_typed_container_decoding_rejects_one_past_max_depth(annotation):
     with pytest.raises(DecodeError, match=re.escape("max_depth=2")):
         Codec(max_depth=2).loads(hessian2.dumps([[[1]]]), type=annotation)
+
+
+def test_a_back_reference_check_stays_within_max_depth_however_much_it_reaches():
+    # Each link is shallow on the wire but refers back to the previous one,
+    # so the last reaches 10,000 levels of links.
+    links = [{"links": [], "children": []}]
+    for _ in range(10_000):
+        links.append({"links": [], "children": [links[-1]]})
+    data = hessian2.dumps({"links": links, "children": [links[-1]]})
+
+    class Node(TypedDict):
+        links: list[Node]
+        children: list[Node]
+
+    decoded = Codec(max_depth=16).loads(data, type=Node)
+
+    assert decoded["children"][0] is decoded["links"][-1]

@@ -18,7 +18,7 @@ use crate::typed;
 
 /// Decodes the values of one Hessian stream in order, keeping the stream's
 /// class definitions and references between them.
-#[pyclass(frozen, name = "Reader", module = "hessian2._core")]
+#[pyclass(frozen, name = "Reader", module = "hessian2")]
 pub struct Reader {
     codec: Py<PyAny>,
     data: Py<PyBytes>,
@@ -105,10 +105,7 @@ impl Reader {
         let mut decoder =
             Decoder::resume(py, data, saved, registry, unknown, self.max_depth, codec);
         let value = match &ty {
-            Some(ty) => {
-                decoder.keep(ty);
-                decoder.typed(&ty.get().0)
-            }
+            Some(ty) => decoder.typed(&ty.get().0),
             None => decoder.value(),
         };
         match value {

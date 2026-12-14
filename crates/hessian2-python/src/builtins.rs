@@ -4,6 +4,7 @@
 //! writes for a JDK value, with the Python value it decodes to and, for most, the Python type that
 //! encodes to it.
 
+use pyo3::exceptions::PyArithmeticError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -295,7 +296,9 @@ impl Builtin {
             Self::Float => {
                 let value = fields.get(0)?;
                 if value.is_instance_of::<PyFloat>() || value.is_instance_of::<PyInt>() {
-                    Ok(PyFloat::new(py, value.extract()?).into_any())
+                    // An int past float's range raises OverflowError.
+                    let value = value.extract().map_err(|_| fields.out_of_range())?;
+                    Ok(PyFloat::new(py, value).into_any())
                 } else {
                     Err(fields.wrong_type(0, "a number"))
                 }
@@ -538,15 +541,23 @@ fn is_decimal(text: &[u8]) -> bool {
 /// # Errors
 ///
 /// Raises `DecodeError` when `text` is not in that form, rather than letting
-/// `Decimal` accept forms Java never writes, such as `NaN`.
+/// `Decimal` accept forms Java never writes, such as `NaN`, or when its
+/// exponent is past what `Decimal` holds.
 fn decimal_from<'py>(py: Python<'py>, text: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyAny>> {
-    if !is_decimal(text.to_str()?.as_bytes()) {
-        return Err(DecodeError::new_err(format!(
+    let invalid = || -> PyResult<PyErr> {
+        Ok(DecodeError::new_err(format!(
             "invalid {DECIMAL} {}",
             text.repr()?
-        )));
+        )))
+    };
+    // A string with unpaired surrogates has no UTF-8 form.
+    if !text.to_str().is_ok_and(|text| is_decimal(text.as_bytes())) {
+        return Err(invalid()?);
     }
-    api(py)?.decimal.bind(py).call1((text,))
+    match api(py)?.decimal.bind(py).call1((text,)) {
+        Err(error) if error.is_instance_of::<PyArithmeticError>(py) => Err(invalid()?),
+        result => result,
+    }
 }
 
 /// Returns the 36-character form `UUID.toString` writes for a `uuid.UUID`.
@@ -589,7 +600,12 @@ fn uuid_from_text<'py>(
     py: Python<'py>,
     text: &Bound<'py, PyString>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    match parse_uuid(text.to_str()?.as_bytes()) {
+    // A string with unpaired surrogates has no UTF-8 form.
+    match text
+        .to_str()
+        .ok()
+        .and_then(|text| parse_uuid(text.as_bytes()))
+    {
         Some(n) => uuid_from_int(py, n),
         None => Err(DecodeError::new_err(format!(
             "invalid {UUID} {}",
