@@ -4,6 +4,8 @@ User-visible changes to hessian2 are recorded here.
 
 ## Unreleased
 
+## [0.3.1] - 2026-12-14
+
 ### Fixed
 
 - Python: `Reader.load` no longer revisits every earlier object in the stream,
