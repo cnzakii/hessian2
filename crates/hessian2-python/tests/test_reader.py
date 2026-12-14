@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import gc
 import re
 import time
 import typing
@@ -193,19 +194,29 @@ def test_reader_reference_validation_stays_bounded_across_load_calls():
 
 
 def test_reader_load_time_stays_linear_in_the_streams_class_definitions():
-    count = 100_000
-    data = hessian2.dumps_many(
-        [HessianObject(f"reader.C{i}", {"a": i}) for i in range(count)]
-    )
-    reader = Codec(unknown_class="hessian_object").reader(data)
-    started = time.perf_counter()
+    def load_all(count: int) -> float:
+        data = hessian2.dumps_many(
+            [HessianObject(f"reader.C{i}", {"a": i}) for i in range(count)]
+        )
+        best = float("inf")
+        for _ in range(3):
+            reader = Codec(unknown_class="hessian_object").reader(data)
+            started = time.perf_counter()
+            last = [reader.load() for _ in range(count)][-1]
+            best = min(best, time.perf_counter() - started)
+        assert last == HessianObject(f"reader.C{count - 1}", {"a": count - 1})
+        return best
 
-    last = [reader.load() for _ in range(count)][-1]
+    gc.disable()
+    try:
+        small, large = load_all(25_000), load_all(100_000)
+    finally:
+        gc.enable()
 
-    # A complexity bound, not a benchmark: linear loads take about 0.1 s,
-    # and rebuilding per-class state for every earlier definition about 2.5 s.
-    assert time.perf_counter() - started < 1.0
-    assert last == HessianObject(f"reader.C{count - 1}", {"a": count - 1})
+    # A complexity bound, not a benchmark, and relative so that a slow runner
+    # passes: four times the definitions take about four times as long, and
+    # rebuilding per-class state for every earlier definition about sixteen.
+    assert large < 8 * small
 
 
 def test_reader_checks_a_back_reference_against_a_later_loads_annotation():
