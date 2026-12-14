@@ -4,6 +4,8 @@ User-visible changes to hessian2 are recorded here.
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-14
+
 ### Fixed
 
 - Python: Out-of-range JDK values and unpaired surrogates in `BigDecimal` or
@@ -28,7 +30,7 @@ User-visible changes to hessian2 are recorded here.
   `TypeError`; `LiteralString` decodes as `str`.
 - Python: `Codec` cannot be subclassed; `java_name` returns `None` for
   abstract collections; `Reader.__module__` is `hessian2`.
-- Rust: `ClassDef` fields are private behind `name()` and `fields()`; negative
+- Rust, breaking: `ClassDef` fields are private (`name()`, `fields()`); negative
   indexes fail as `UnknownClass`, `UnknownType`, or `UnknownRef`.
 
 ## [0.2.1] - 2026-11-23
