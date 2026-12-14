@@ -81,6 +81,7 @@ def check(directory: Path, version: str) -> None:
             check_metadata(archive.read(metadata[0]), version)
             if not {
                 "hessian2/__init__.py",
+                "hessian2/_annotations.py",
                 "hessian2/_core.pyi",
                 "hessian2/py.typed",
             } <= set(names):

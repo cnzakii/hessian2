@@ -403,3 +403,29 @@ def test_a_union_member_that_stops_applying_does_not_panic() -> None:
     data = hessian2.dumps(value, type=tuple[hessian2.Long] | dict[str, hessian2.Long])
 
     assert same(hessian2.loads(data), [1, 2])
+
+
+def test_an_annotation_that_is_not_a_type_is_refused_when_encoding():
+    with pytest.raises(TypeError, match=re.escape("string annotation")):
+        hessian2.dumps(7, type="hessian2.Long")
+    with pytest.raises(TypeError, match=re.escape("which is not a type")):
+        hessian2.dumps(hessian2.Typed(7, [int]))
+
+
+@pytest.mark.parametrize(
+    ("value", "tag"),
+    [
+        (dt.datetime(2024, 1, 2, 3, 4, tzinfo=dt.UTC), hessian2.Instant),
+        (dt.datetime(2024, 1, 2, 3, 4), hessian2.LocalDateTime),
+    ],
+    ids=["aware", "naive"],
+)
+def test_a_union_of_aware_and_naive_datetime_tags_writes_each_by_its_value(value, tag):
+    union = hessian2.Instant | hessian2.LocalDateTime
+
+    assert hessian2.dumps(value, type=union) == hessian2.dumps(value, type=tag)
+
+
+def test_two_aware_datetime_tags_in_a_union_are_refused():
+    with pytest.raises(TypeError, match=re.escape("same values")):
+        hessian2.dumps(None, type=hessian2.Instant | hessian2.ZonedDateTime)

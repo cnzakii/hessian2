@@ -1,6 +1,6 @@
 //! References wire contracts.
 
-use hessian2_core::{ClassDef, Reader, Token, Writer};
+use hessian2_core::{Reader, Token, Writer};
 
 fn written(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
     let mut writer = Writer::new();
@@ -24,13 +24,8 @@ fn lists_maps_and_objects_share_reference_numbers() {
     });
     let mut reader = Reader::new(&bytes);
     assert_eq!(reader.next_token().unwrap(), Token::Object { class: 0 });
-    assert_eq!(
-        reader.class(0),
-        &ClassDef {
-            name: "Car".into(),
-            fields: vec!["color".into(), "model".into()]
-        }
-    );
+    assert_eq!(reader.class(0).name(), "Car");
+    assert_eq!(reader.class(0).fields(), ["color", "model"]);
     reader.skip().unwrap();
     reader.skip().unwrap();
     assert_eq!(
@@ -71,7 +66,7 @@ fn class_and_reference_indexes_survive_multiple_top_level_values() {
     let mut reader = Reader::new(writer.as_bytes());
     for class in 0..17 {
         assert_eq!(reader.next_token().unwrap(), Token::Object { class });
-        assert_eq!(reader.class(class).name, format!("C{class}"));
+        assert_eq!(reader.class(class).name(), format!("C{class}"));
         assert_eq!(reader.next_token().unwrap(), Token::Ref(class));
     }
     reader.skip().unwrap();
@@ -100,7 +95,7 @@ fn skipping_nested_beans_keeps_all_three_stream_tables() {
 
     let mut reader = Reader::new(writer.as_bytes());
     reader.skip().unwrap();
-    assert_eq!(reader.class(0).name, "Bean");
+    assert_eq!(reader.class(0).name(), "Bean");
     assert_eq!(reader.type_name(0), "[[int");
     assert_eq!(reader.type_name(1), "[int");
     assert_eq!(reader.next_token().unwrap(), Token::Object { class: 0 });
@@ -126,7 +121,7 @@ fn class_and_value_indexes_cross_compact_integer_boundaries() {
     let mut reader = Reader::new(writer.as_bytes());
     for index in 0..=2048 {
         assert_eq!(reader.next_token().unwrap(), Token::Object { class: index });
-        assert_eq!(reader.class(index).name, format!("C{index}"));
+        assert_eq!(reader.class(index).name(), format!("C{index}"));
         assert_eq!(reader.next_token().unwrap(), Token::Ref(index));
     }
     assert!(reader.is_empty());
@@ -151,7 +146,7 @@ fn a_resumed_reader_keeps_the_stream_tables() {
     let mut reader = Reader::resume(input, state);
     assert_eq!(reader.next_token().unwrap(), Token::Ref(0));
     assert_eq!(reader.next_token().unwrap(), Token::Object { class: 0 });
-    assert_eq!(reader.class(0).name, "Bean");
+    assert_eq!(reader.class(0).name(), "Bean");
     assert_eq!(reader.next_token().unwrap(), Token::Int(2));
     assert!(reader.is_empty());
 }

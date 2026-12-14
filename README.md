@@ -222,13 +222,14 @@ still decode by their own annotations.
   `Node[T] | None`, a recursive TypedDict, or a recursive type alias, is
   checked at every level. A union that contains itself directly, as in
   `type Loop = int | Loop`, raises `TypeError`.
-- A back-reference is checked, contents included, against the annotation
-  where it appears, but not converted: it is the same object, so it must
-  already have that shape. An instance your code changed after it was
-  built, in a post-init method or a reader's earlier result, is checked by
-  its class only.
-- A converter's result is checked by its class and type arguments, not
-  field by field.
+- A back-reference is the same object, so it keeps the type it was first
+  decoded as. Where a list, dict, or tuple, or a class with type arguments
+  such as `Node[int]`, is expected, it fits only if first decoded as that
+  same type, or if the annotation takes any contents, such as `list`; one
+  first decoded as plain data, as in an `Any` position, fits nothing more
+  specific. Other values are checked by class.
+- A converter's result is checked by its class only: the converter receives
+  plain data and validates it, as Pydantic's `model_validate` does.
 - `Literal` and other special forms decode any value. Use a validation hook
   or a Converter for constraints beyond types.
 - An error inside a value says where it happened, as in
@@ -668,6 +669,15 @@ the original as its `__cause__`. Excess encoding depth raises `EncodeError`.
 Lengths and references are checked, but `max_depth` does not cap total
 memory or CPU use. Limit incoming message size in the application. See
 [SECURITY.md](SECURITY.md).
+
+## Threads
+
+A `Codec` is safe to share between threads, on free-threaded CPython too:
+each call keeps its own stream state, and registrations do not change calls
+in progress. A `Reader` decodes one value at a time; a `load` while another
+runs raises `RuntimeError`. Do not change a value while another thread
+encodes it: dicts are encoded from a copy, and a list or set that changes
+size raises `EncodeError`.
 
 ## Development and community
 

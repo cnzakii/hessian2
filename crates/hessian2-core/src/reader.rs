@@ -10,8 +10,20 @@ pub const MAX_SKIP_DEPTH: usize = 1024;
 /// that later objects fill in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassDef {
-    pub name: String,
-    pub fields: Vec<String>,
+    name: String,
+    fields: Vec<String>,
+}
+
+impl ClassDef {
+    /// Returns the class's type name, such as `com.example.User`.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the field names, in the order an object's values follow.
+    pub fn fields(&self) -> &[String] {
+        &self.fields
+    }
 }
 
 /// One step of a Hessian stream.
@@ -81,6 +93,7 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// Returns a reader at the start of `input`, a whole Hessian stream.
     pub fn new(input: &'a [u8]) -> Self {
         Self {
             input,
@@ -219,7 +232,7 @@ impl<'a> Reader<'a> {
                 }
                 b'O' | 0x60..=0x6F => {
                     let class = if tag == b'O' {
-                        self.index()?
+                        self.index(ErrorKind::UnknownClass)?
                     } else {
                         usize::from(tag - 0x60)
                     };
@@ -230,7 +243,7 @@ impl<'a> Reader<'a> {
                     Token::Object { class }
                 }
                 b'Q' => {
-                    let index = self.index()?;
+                    let index = self.index(ErrorKind::UnknownRef)?;
                     if index >= self.started {
                         return Err(Error::new(ErrorKind::UnknownRef, start));
                     }
@@ -244,6 +257,10 @@ impl<'a> Reader<'a> {
 
     /// Consumes the `Z` that closes a variable-length list or a map and
     /// returns `true`, or returns `false` when another value follows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::UnexpectedEof`] when the input ends first.
     pub fn end(&mut self) -> Result<bool, Error> {
         match self.input.get(self.pos) {
             Some(b'Z') => {
@@ -340,15 +357,16 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn index(&mut self) -> Result<usize, Error> {
+    /// Reads an int that must not be negative, failing as `negative` if it is.
+    fn index(&mut self, negative: ErrorKind) -> Result<usize, Error> {
         let start = self.pos;
-        usize::try_from(self.int()?).map_err(|_| Error::new(ErrorKind::InvalidLength, start))
+        usize::try_from(self.int()?).map_err(|_| Error::new(negative, start))
     }
 
     /// Reads a count of values; each value takes at least one byte.
     fn length(&mut self) -> Result<usize, Error> {
         let start = self.pos;
-        let len = self.index()?;
+        let len = self.index(ErrorKind::InvalidLength)?;
         if len > self.input.len() - self.pos {
             return Err(Error::new(ErrorKind::InvalidLength, start));
         }
@@ -369,7 +387,7 @@ impl<'a> Reader<'a> {
                 Ok(self.types.len() - 1)
             }
             Some(_) => {
-                let index = self.index()?;
+                let index = self.index(ErrorKind::UnknownType)?;
                 if index >= self.types.len() {
                     return Err(Error::new(ErrorKind::UnknownType, start));
                 }

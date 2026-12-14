@@ -38,8 +38,8 @@ let mut reader = Reader::new(&bytes);
 let Token::Object { class } = reader.next_token()? else {
     panic!("expected an object");
 };
-assert_eq!(reader.class(class).name, "com.example.User");
-assert_eq!(reader.class(class).fields, ["name", "age"]);
+assert_eq!(reader.class(class).name(), "com.example.User");
+assert_eq!(reader.class(class).fields(), ["name", "age"]);
 assert_eq!(reader.next_token()?, Token::String(b"alice".as_slice().into()));
 assert_eq!(reader.next_token()?, Token::Int(30));
 assert!(reader.is_empty());

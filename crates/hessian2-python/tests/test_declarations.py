@@ -353,6 +353,29 @@ def test_generic_dataclasses_resolve_their_type_parameters() -> None:
     assert same(codec.loads(codec.dumps(Box(1))), Box(1))
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 is 3.12+")
+def test_type_parameters_shadow_module_globals_of_the_same_name() -> None:
+    name = "_pep695_box"
+    made = types.ModuleType(name)
+    made.__dict__.update(hessian2=hessian2, dataclasses=dataclasses)
+    sys.modules[name] = made
+    source = (
+        "from __future__ import annotations\n"
+        "T = str\n"
+        "@hessian2.java_class('Box695')\n"
+        "@dataclasses.dataclass\n"
+        "class Box[T]:\n    item: T\n"
+    )
+    try:
+        exec(compile(source, name, "exec"), made.__dict__)
+        codec = Codec()
+        codec.register(made.Box)
+
+        assert same(codec.loads(codec.dumps(made.Box(1))), made.Box(1))
+    finally:
+        del sys.modules[name]
+
+
 @pytest.mark.parametrize(
     ("tp", "expected"),
     [
@@ -470,6 +493,44 @@ def test_java_name_uses_converters_for_tuple_and_none_positions(kind):
 
 def test_a_plain_fixed_tuple_has_no_single_java_class_name():
     assert hessian2.java_name(tuple[int, str]) is None
+
+
+def test_an_undeclared_generic_with_arguments_has_no_java_class_name():
+    @dataclasses.dataclass
+    class Plain(typing.Generic[_Item]):
+        x: _Item
+
+    assert hessian2.java_name(Plain[int]) is None
+
+
+def test_a_string_inside_an_annotation_is_refused():
+    with pytest.raises(TypeError, match=re.escape("string annotation 'int'")):
+        hessian2.dumps([1], type=list["int"])
+    with pytest.raises(TypeError, match=re.escape("string annotation 'int'")):
+        hessian2.loads(hessian2.dumps([1]), type=list["int"])
+
+
+def test_a_param_spec_argument_takes_any_value():
+    assert hessian2.loads(hessian2.dumps([1]), type=list[typing.ParamSpec("P")]) == [1]
+
+
+def test_a_final_field_takes_its_declared_type():
+    @hessian2.java_class("com.example.Fixed")
+    @dataclasses.dataclass
+    class Fixed:
+        n: typing.Final[int] = 3
+
+    assert hessian2.loads(hessian2.dumps(Fixed()), type=Fixed) == Fixed()
+
+
+def test_an_outer_tag_wins_over_the_tag_inside_a_new_type():
+    big = typing.NewType("big", hessian2.BigInteger)
+    retagged = typing.Annotated[big, *typing.get_args(hessian2.Long)[1:]]
+
+    assert hessian2.dumps(5, type=retagged) == hessian2.dumps(5, type=hessian2.Long)
+    assert hessian2.dumps(5, type=hessian2.BigInteger) != hessian2.dumps(
+        5, type=hessian2.Long
+    )
 
 
 @pytest.mark.parametrize(
@@ -679,6 +740,59 @@ def test_registration_resolves_each_class_where_it_was_defined() -> None:
     root, value = factory()
     codec = Codec()
     codec.register(root)
+
+    assert same(codec.loads(codec.dumps(value)), value)
+
+
+def test_a_base_class_from_another_function_resolves_in_its_module() -> None:
+    def factory() -> type:
+        @dataclasses.dataclass
+        class Base:
+            n: int
+
+        return Base
+
+    base = factory()
+
+    @hessian2.java_class("com.example.FromBase")
+    @dataclasses.dataclass
+    class FromBase(base):  # type: ignore[misc, valid-type]
+        s: str
+
+    value = FromBase(1, "x")
+
+    assert same(hessian2.loads(hessian2.dumps(value), type=FromBase), value)
+
+
+def test_a_base_class_resolves_its_annotations_where_it_was_defined() -> None:
+    def factory() -> tuple[type, type]:
+        @hessian2.java_class("BasePart")
+        @dataclasses.dataclass
+        class Part:
+            n: int
+
+        @hessian2.java_class("Base")
+        @dataclasses.dataclass
+        class Base:
+            part: Part
+
+        return Base, Part
+
+    base, base_part = factory()
+
+    @hessian2.java_class("DerivedPart")
+    @dataclasses.dataclass
+    class Part:
+        s: str
+
+    @hessian2.java_class("Derived")
+    @dataclasses.dataclass
+    class Derived(base):  # type: ignore[misc, valid-type]
+        other: Part
+
+    codec = Codec()
+    codec.register(Derived)
+    value = Derived(base_part(1), Part("x"))
 
     assert same(codec.loads(codec.dumps(value)), value)
 
@@ -924,10 +1038,25 @@ class _ValueMap(dict[str, _Item]):
     pass
 
 
-def test_tags_in_arguments_that_do_not_type_items_are_refused() -> None:
+class _Tagged(TypedDict):
+    n: hessian2.Long
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        hessian2.Long,
+        tuple[hessian2.Long, int],
+        dict[str, hessian2.Long],
+        _Tagged,
+        hessian2.Long | None,
+    ],
+    ids=["tag", "tuple", "dict", "typed-dict", "union"],
+)
+def test_tags_in_arguments_that_do_not_type_items_are_refused(argument) -> None:
     # _ValueMap's one argument is not its key and value.
     with pytest.raises(TypeError, match=re.escape("tags in the arguments")):
-        hessian2.dumps(_ValueMap(x=7), type=_ValueMap[hessian2.Long])
+        hessian2.dumps(_ValueMap(x=7), type=_ValueMap[argument])
 
 
 def test_encoding_a_generic_reads_none_of_its_fields() -> None:
@@ -1023,9 +1152,11 @@ def test_nested_generics_compile_in_linear_time(
     for _ in range(40):
         annotation, value = _Nest[annotation], _Nest(value)
     # Complexity bound: private call counts avoid a machine-dependent timing assertion.
-    strip, reads = hessian2._strip, []
-    monkeypatch.setattr(hessian2, "_strip", lambda tp: reads.append(tp) or strip(tp))
-    hessian2._type_plan(annotation)
+    strip, reads = hessian2._annotations._strip, []
+    monkeypatch.setattr(
+        hessian2._annotations, "_strip", lambda tp: reads.append(tp) or strip(tp)
+    )
+    hessian2._annotations._type_plan(annotation)
 
     assert len(reads) <= 41
     monkeypatch.undo()
@@ -1077,3 +1208,131 @@ def test_a_new_type_defined_in_a_function_resolves() -> None:
 
     assert wire.endswith(b"\xe7")
     assert same(hessian2.loads(wire, type=LocalUser), LocalUser(7))
+
+
+def test_annotations_resolve_in_the_class_module_whatever_the_caller_names():
+    def module(name: str, source: str) -> types.ModuleType:
+        made = types.ModuleType(name)
+        made.__dict__.update(hessian2=hessian2, dataclasses=dataclasses)
+        sys.modules[name] = made
+        exec(
+            compile("from __future__ import annotations\n" + source, name, "exec"),
+            made.__dict__,
+        )
+        return made
+
+    try:
+        models = module(
+            "_order_models",
+            "@hessian2.java_class('com.example.Place')\n"
+            "@dataclasses.dataclass\n"
+            "class Place:\n    city: str\n"
+            "@dataclasses.dataclass\n"
+            "class Order:\n    place: Place\n"
+            "class Api:\n"
+            "    @dataclasses.dataclass\n"
+            "    class Node:\n"
+            "        place: Place\n"
+            "        next: Node | None = None\n",
+        )
+        base = module(
+            "_item_base",
+            "@hessian2.java_class('com.example.Item')\n"
+            "@dataclasses.dataclass\n"
+            "class Item:\n    n: int\n"
+            "@dataclasses.dataclass\n"
+            "class Base:\n    other: Item | int\n",
+        )
+
+        @hessian2.java_class("com.example.Legacy")
+        @dataclasses.dataclass
+        class Legacy:
+            city: str
+
+        def configure(codec: Codec) -> None:
+            # A caller's local of the same name must not stand in.
+            Place = Legacy  # noqa: F841
+            codec.register(models.Order, name="com.example.Order")
+            # Node fails to resolve in its module alone, so the caller's
+            # names are tried, except those the module defines.
+            codec.register(models.Api.Node, name="com.example.Node")
+
+        codec = Codec()
+        configure(codec)
+        order = models.Order(models.Place("Hangzhou"))
+        assert same(codec.loads(codec.dumps(order)), order)
+        node = models.Api.Node(
+            models.Place("Hangzhou"), models.Api.Node(models.Place("Ningbo"))
+        )
+        assert same(codec.loads(codec.dumps(node)), node)
+
+        # A subclass in another module, named like a class of its base's
+        # module, does not stand in for it either.
+        derived = module(
+            "_item_child",
+            "import _item_base\n"
+            "@hessian2.java_class('com.example.Derived')\n"
+            "@dataclasses.dataclass\n"
+            "class Item(_item_base.Base):\n    pass\n",
+        ).Item
+        value = derived(base.Item(1))
+        assert same(hessian2.loads(hessian2.dumps(value), type=derived), value)
+    finally:
+        for name in ("_order_models", "_item_base", "_item_child"):
+            sys.modules.pop(name, None)
+
+
+def test_names_python_cannot_see_from_the_annotation_raise_type_error():
+    made = types.ModuleType("_nested_models")
+    made.__dict__.update(hessian2=hessian2, dataclasses=dataclasses)
+    sys.modules["_nested_models"] = made
+    try:
+        exec(
+            compile(
+                "from __future__ import annotations\n"
+                "class Api:\n"
+                "    @dataclasses.dataclass\n"
+                "    class Address:\n        city: str\n"
+                "    @hessian2.java_class('com.example.User')\n"
+                "    @dataclasses.dataclass\n"
+                "    class User:\n        home: Address\n",
+                "_nested_models",
+                "exec",
+            ),
+            made.__dict__,
+        )
+        # A class body cannot see its enclosing class's names, in Python
+        # either, so a module global of that name cannot stand in.
+        with pytest.raises(TypeError, match=re.escape("cannot resolve")):
+            hessian2.dumps(made.Api.User(made.Api.Address("Hangzhou")))
+    finally:
+        sys.modules.pop("_nested_models", None)
+
+
+def test_codec_cannot_be_subclassed():
+    with pytest.raises(TypeError, match=re.escape("cannot be subclassed")):
+
+        class Custom(Codec):
+            pass
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [typing.Sequence[int], collections.abc.Sequence, collections.abc.Mapping],
+    ids=["subscripted", "sequence", "mapping"],
+)
+def test_java_name_gives_none_for_abstract_collections(annotation):
+    assert hessian2.java_name(annotation) is None
+
+
+def test_a_malformed_string_annotation_raises_type_error():
+    @dataclasses.dataclass
+    class Broken:
+        value: "int["  # noqa: F722
+
+    with pytest.raises(TypeError, match=re.escape("cannot resolve the annotations")):
+        Codec().register(Broken, name="com.example.Broken")
+
+
+def test_reader_belongs_to_the_package():
+    assert hessian2.Reader.__module__ == "hessian2"

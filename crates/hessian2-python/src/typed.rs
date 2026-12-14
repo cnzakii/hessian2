@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::address::{AddressMap, AddressSet};
+use crate::address::AddressMap;
 use pyo3::PyTraverseError;
 use pyo3::exceptions::PyValueError;
 use pyo3::gc::PyVisit;
@@ -17,7 +17,7 @@ use pyo3::types::{
 };
 
 /// The container a Hessian list decodes into.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Items {
     List,
     Tuple,
@@ -27,7 +27,13 @@ pub enum Items {
 
 /// The types of a generic class's fields for one choice of its type
 /// parameters, such as `item: Address` for `Box[Address]`, by attribute.
-pub type Fields = HashMap<String, Type>;
+#[derive(Debug)]
+pub struct Fields {
+    pub types: HashMap<String, Type>,
+    /// The annotation they come from, such as `Box[Address]`, which names
+    /// them wherever it is compiled from.
+    pub annotation: Py<PyAny>,
+}
 
 /// What a decoded value must be, and how containers are built.
 #[derive(Debug)]
@@ -44,20 +50,29 @@ pub enum Type {
     /// `Date` or `LocalDateTime` annotation requires.
     DateTime(bool),
     /// A list, tuple, or set of items of one type.
-    Items(Items, Box<Type>),
+    Items(Items, Arc<Type>),
     /// A tuple with one type per position.
-    Tuple(Vec<Type>),
+    Tuple(Arc<[Type]>),
     /// A dict with typed keys and values.
-    Map(Box<Type>, Box<Type>),
-    /// A dict with values typed by string key, and the keys it must have,
-    /// as a `TypedDict` declares them.
-    Keys(HashMap<String, Type>, Vec<String>),
+    Map(Arc<Type>, Arc<Type>),
+    /// A dict with values typed by string key, as a `TypedDict` declares.
+    Keys(Arc<TypedDict>),
     /// A value of any of the members.
     Union(Vec<Type>),
     /// The type of an annotation that contains this position, such as
     /// `Node[int] | None` within `Node[int]`, compiled when a value reaches
     /// it. Never a union member, so selecting a member needs no lookup.
     Ref(Py<PyAny>),
+}
+
+/// The keys a `TypedDict` declares: the type of each key's value, and the
+/// keys a dict must have.
+#[derive(Debug)]
+pub struct TypedDict {
+    pub types: HashMap<String, Type>,
+    pub required: Vec<String>,
+    /// The annotation they come from, as for [`Fields`].
+    pub annotation: Py<PyAny>,
 }
 
 impl Type {
@@ -80,7 +95,7 @@ impl Type {
                 .map(|item| Self::parse(&item?))
                 .collect()
         };
-        let boxed = |index: usize| Ok::<_, PyErr>(Box::new(Self::parse(&plan.get_item(index)?)?));
+        let boxed = |index: usize| Ok::<_, PyErr>(Arc::new(Self::parse(&plan.get_item(index)?)?));
         let by_key = |index: usize| -> PyResult<HashMap<String, Self>> {
             let mut types = HashMap::new();
             for (key, value) in plan.get_item(index)?.cast::<PyDict>()?.iter() {
@@ -94,7 +109,10 @@ impl Type {
         Ok(match plan.get_item(0)?.cast::<PyString>()?.to_str()? {
             "is" => {
                 let fields = if plan.len() > 2 {
-                    Some(Arc::new(by_key(2)?))
+                    Some(Arc::new(Fields {
+                        types: by_key(2)?,
+                        annotation: plan.get_item(3)?.unbind(),
+                    }))
                 } else {
                     None
                 };
@@ -111,9 +129,13 @@ impl Type {
                 Self::Items(items, boxed(2)?)
             }
             "datetime" => Self::DateTime(plan.get_item(1)?.extract()?),
-            "tuple" => Self::Tuple(members(1)?),
+            "tuple" => Self::Tuple(members(1)?.into()),
             "map" => Self::Map(boxed(1)?, boxed(2)?),
-            "keys" => Self::Keys(by_key(1)?, plan.get_item(2)?.extract()?),
+            "keys" => Self::Keys(Arc::new(TypedDict {
+                types: by_key(1)?,
+                required: plan.get_item(2)?.extract()?,
+                annotation: plan.get_item(3)?.unbind(),
+            })),
             "union" => Self::Union(members(1)?),
             "ref" => Self::Ref(plan.get_item(1)?.unbind()),
             other => return Err(unknown(other)),
@@ -166,9 +188,9 @@ impl Type {
 
     /// Returns the classes the type, or the members of a union, name, with
     /// their field types where given.
-    pub fn classes(&self) -> impl Iterator<Item = (&Py<PyType>, Option<&Fields>)> {
+    pub fn classes(&self) -> impl Iterator<Item = (&Py<PyType>, Option<&Arc<Fields>>)> {
         self.members().iter().filter_map(|member| match member {
-            Self::Is(ty, fields) => Some((ty, fields.as_deref())),
+            Self::Is(ty, fields) => Some((ty, fields.as_ref())),
             _ => None,
         })
     }
@@ -200,56 +222,42 @@ impl Type {
     }
 
     /// Returns whether a value already decoded, as a back-reference is,
-    /// fits the type, checking its contents as well.
+    /// fits the type, given the type its contents were first decoded as.
     ///
-    /// `checked` holds the (value, type) pairs found to fit before, which
-    /// fit again without a walk; pairs this check finds are added when the
-    /// value fits. A value the check reaches
-    /// again, through a cycle, counts as fitting on the second visit.
-    /// Instances of classes are checked by class, and by the fields that
-    /// type arguments give: their own fields were checked when they were
-    /// built. An instance still being filled has its fields checked once
-    /// filled, by [`Refs::filled`].
-    pub fn holds(
+    /// A value has one type: the one it was first decoded as. Its contents
+    /// are not walked again, so a back-reference to a list, dict, tuple, or
+    /// instance of a generic class fits only that same type, or one that
+    /// takes any contents, such as `list`. Scalars and instances of other
+    /// classes are checked by class: their fields were checked when they
+    /// were built, whatever position they filled.
+    ///
+    /// # Errors
+    ///
+    /// As for [`lookup`], when a [`Type::Ref`] is first resolved.
+    pub fn fits<'py>(
         &self,
-        value: &Bound<'_, PyAny>,
-        checked: &mut AddressSet,
-        refs: &mut Refs<'_>,
-    ) -> bool {
-        let mut seen = AddressSet::default();
-        let fits = self.holds_in(value, &mut seen, checked, refs);
-        if fits {
-            checked.extend(seen);
-        }
-        fits
-    }
-
-    fn holds_in(
-        &self,
-        value: &Bound<'_, PyAny>,
-        seen: &mut AddressSet,
-        checked: &AddressSet,
-        refs: &mut Refs<'_>,
-    ) -> bool {
-        let pair = (value.as_ptr() as usize, std::ptr::from_ref(self) as usize);
-        if checked.contains(&pair) || !seen.insert(pair) {
-            return true;
-        }
-        let all = |items: &Bound<'_, PyAny>, ty: &Self, seen: &mut AddressSet, refs: &mut Refs| {
-            items.try_iter().is_ok_and(|iter| {
-                iter.flatten()
-                    .all(|item| ty.holds_in(&item, seen, checked, refs))
-            })
+        value: &Bound<'py, PyAny>,
+        decoded: Option<&Self>,
+        resolved: &mut Resolved<'py>,
+    ) -> PyResult<bool> {
+        let same = |resolved: &mut Resolved<'py>| match decoded {
+            Some(decoded) => decoded.same(self, resolved, 0),
+            None => Ok(false),
         };
-        match self {
+        Ok(match self {
             Self::Any => true,
             Self::Null => value.is_none(),
             Self::DateTime(aware) => aware_datetime(value) == Some(*aware),
             Self::Is(ty, fields) => {
                 accepts(ty.bind(value.py()), value)
                     && match fields {
-                        Some(fields) if refs.defer(value, fields) => true,
-                        _ => fields_hold(value, fields.as_deref(), seen, checked, refs),
+                        None => true,
+                        // A registered subclass keeps the position's fields.
+                        Some(fields) => matches!(
+                            decoded,
+                            Some(Self::Is(_, Some(found)))
+                                if same_annotation(&found.annotation, &fields.annotation)
+                        ),
                     }
             }
             Self::Items(items, item) => {
@@ -259,43 +267,28 @@ impl Type {
                     Items::Set => value.is_exact_instance_of::<PySet>(),
                     Items::FrozenSet => value.is_exact_instance_of::<PyFrozenSet>(),
                 };
-                exact && all(value, item, seen, refs)
+                exact && (matches!(**item, Self::Any) || same(resolved)?)
             }
-            Self::Tuple(types) => value.cast::<PyTuple>().is_ok_and(|tuple| {
-                value.is_exact_instance_of::<PyTuple>()
-                    && tuple.len() == types.len()
-                    && tuple
-                        .iter()
-                        .zip(types)
-                        .all(|(item, ty)| ty.holds_in(&item, seen, checked, refs))
-            }),
-            Self::Map(key, item) => value.cast::<PyDict>().is_ok_and(|dict| {
+            Self::Tuple(_) => value.is_exact_instance_of::<PyTuple>() && same(resolved)?,
+            Self::Map(key, item) => {
                 value.is_exact_instance_of::<PyDict>()
-                    && dict.iter().all(|(k, v)| {
-                        key.holds_in(&k, seen, checked, refs)
-                            && item.holds_in(&v, seen, checked, refs)
-                    })
-            }),
-            Self::Keys(keys, required) => value.cast::<PyDict>().is_ok_and(|dict| {
-                value.is_exact_instance_of::<PyDict>()
-                    && required
-                        .iter()
-                        .all(|key| dict.contains(key.as_str()).unwrap_or(false))
-                    && dict.iter().all(|(k, v)| {
-                        let ty = k
-                            .cast::<PyString>()
-                            .ok()
-                            .and_then(|k| keys.get(k.to_str().ok()?));
-                        ty.is_none_or(|ty| ty.holds_in(&v, seen, checked, refs))
-                    })
-            }),
-            Self::Union(members) => members
-                .iter()
-                .any(|member| member.holds_in(value, seen, checked, refs)),
-            Self::Ref(annotation) => refs
-                .resolve(annotation)
-                .is_ok_and(|ty| ty.get().0.holds_in(value, seen, checked, refs)),
-        }
+                    && (matches!((&**key, &**item), (Self::Any, Self::Any)) || same(resolved)?)
+            }
+            Self::Keys(_) => value.is_exact_instance_of::<PyDict>() && same(resolved)?,
+            Self::Union(members) => {
+                for member in members {
+                    if member.fits(value, decoded, resolved)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            Self::Ref(annotation) => resolved
+                .resolve(annotation)?
+                .get()
+                .0
+                .fits(value, decoded, resolved)?,
+        })
     }
 
     /// Visits the classes the type refers to, for an owner's `__traverse__`.
@@ -304,60 +297,85 @@ impl Type {
             Self::Any | Self::Null | Self::DateTime(_) => Ok(()),
             Self::Is(ty, fields) => {
                 visit.call(ty)?;
-                fields
-                    .iter()
-                    .flat_map(|fields| fields.values())
-                    .try_for_each(|t| t.traverse(visit))
+                if let Some(fields) = fields {
+                    visit.call(&fields.annotation)?;
+                    fields.types.values().try_for_each(|t| t.traverse(visit))?;
+                }
+                Ok(())
             }
             Self::Items(_, item) => item.traverse(visit),
             Self::Map(key, value) => {
                 key.traverse(visit)?;
                 value.traverse(visit)
             }
-            Self::Tuple(types) | Self::Union(types) => {
-                types.iter().try_for_each(|t| t.traverse(visit))
+            Self::Tuple(types) => types.iter().try_for_each(|t| t.traverse(visit)),
+            Self::Union(types) => types.iter().try_for_each(|t| t.traverse(visit)),
+            Self::Keys(keys) => {
+                visit.call(&keys.annotation)?;
+                keys.types.values().try_for_each(|t| t.traverse(visit))
             }
-            Self::Keys(keys, _) => keys.values().try_for_each(|t| t.traverse(visit)),
             Self::Ref(annotation) => visit.call(annotation),
         }
     }
-}
 
-/// Returns whether the fields of `value` hold the types `fields` gives them.
-fn fields_hold(
-    value: &Bound<'_, PyAny>,
-    fields: Option<&Fields>,
-    seen: &mut AddressSet,
-    checked: &AddressSet,
-    refs: &mut Refs<'_>,
-) -> bool {
-    fields
-        .iter()
-        .flat_map(|fields| fields.iter())
-        .all(|(attr, ty)| {
-            value
-                .getattr(attr.as_str())
-                .is_ok_and(|field| ty.holds_in(&field, seen, checked, refs))
+    /// Returns whether two types describe the same values: classes by
+    /// identity; TypedDicts and generic classes with type arguments by the
+    /// annotation that names them; [`Type::Ref`]s by annotation, or else by
+    /// what they resolve to; the rest by structure. `depth` counts the
+    /// references resolved on the way here.
+    fn same<'py>(
+        &self,
+        other: &Self,
+        resolved: &mut Resolved<'py>,
+        depth: usize,
+    ) -> PyResult<bool> {
+        Ok(match (self, other) {
+            (Self::Any, Self::Any) | (Self::Null, Self::Null) => true,
+            (Self::DateTime(a), Self::DateTime(b)) => a == b,
+            (Self::Is(a, f), Self::Is(b, g)) => {
+                a.as_ptr() == b.as_ptr()
+                    && match (f, g) {
+                        (None, None) => true,
+                        (Some(f), Some(g)) => same_annotation(&f.annotation, &g.annotation),
+                        _ => false,
+                    }
+            }
+            (Self::Keys(a), Self::Keys(b)) => same_annotation(&a.annotation, &b.annotation),
+            (Self::Ref(a), Self::Ref(b)) if same_annotation(a, b) => true,
+            (Self::Items(a, x), Self::Items(b, y)) => a == b && x.same(y, resolved, depth)?,
+            (Self::Map(a, x), Self::Map(b, y)) => {
+                a.same(b, resolved, depth)? && x.same(y, resolved, depth)?
+            }
+            (Self::Tuple(a), Self::Tuple(b)) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                for (a, b) in a.iter().zip(b.iter()) {
+                    if !a.same(b, resolved, depth)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            // Members in any order, as Python compares unions; two may be
+            // the same, as int | Long compiles, so each side must cover the
+            // other.
+            (Self::Union(a), Self::Union(b)) => {
+                covers(a, b, resolved, depth)? && covers(b, a, resolved, depth)?
+            }
+            (Self::Ref(annotation), other) | (other, Self::Ref(annotation)) => {
+                // shortcut: only aliases that refer to each other without a
+                // TypedDict or generic class between them nest this deep;
+                // they compare as different past it.
+                if depth >= MAX_RESOLVED {
+                    return Ok(false);
+                }
+                let ty = resolved.resolve(annotation)?;
+                ty.get().0.same(other, resolved, depth + 1)?
+            }
+            _ => false,
         })
-}
-
-/// Returns whether a value built by application code, such as a
-/// converter's result, is an instance of `ty` whose fields hold the types
-/// `fields` gives them.
-pub fn instance_holds(
-    ty: &Bound<'_, PyType>,
-    fields: Option<&Fields>,
-    value: &Bound<'_, PyAny>,
-    refs: &mut Refs<'_>,
-) -> bool {
-    accepts(ty, value)
-        && fields_hold(
-            value,
-            fields,
-            &mut AddressSet::default(),
-            &AddressSet::default(),
-            refs,
-        )
+    }
 }
 
 /// Returns whether `value` is an aware `datetime`, one with a UTC offset,
@@ -476,78 +494,51 @@ pub fn lookup<'py>(
     )
 }
 
-/// What back-reference checks share in one decode: the types
-/// [`Type::Ref`] annotations resolve to, kept alive so the type addresses
-/// the checks remember stay theirs, and the instances being filled.
-pub struct Refs<'py> {
-    codec: Bound<'py, PyAny>,
-    types: AddressMap<Bound<'py, TypeObject>>,
-    /// The field types each instance being filled must also hold once
-    /// filled, by its address: a back-reference to it from within, such as
-    /// a child's `parent`, cannot check fields not yet read.
-    filling: AddressMap<Vec<Arc<Fields>>>,
+/// The most references one comparison of types resolves in a row.
+const MAX_RESOLVED: usize = 32;
+
+/// Returns whether every type in `a` is the same as one in `b`.
+fn covers<'py>(
+    a: &[Type],
+    b: &[Type],
+    resolved: &mut Resolved<'py>,
+    depth: usize,
+) -> PyResult<bool> {
+    for a in a {
+        let mut found = false;
+        for b in b {
+            if a.same(b, resolved, depth)? {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-impl<'py> Refs<'py> {
+/// Returns whether two annotations are the same, such as `Node[int]` built
+/// twice.
+fn same_annotation(a: &Py<PyAny>, b: &Py<PyAny>) -> bool {
+    a.as_ptr() == b.as_ptr() || Python::attach(|py| a.bind(py).eq(b.bind(py)).unwrap_or(false))
+}
+
+/// The types the [`Type::Ref`]s of one decode's annotations resolve to.
+pub struct Resolved<'py> {
+    codec: Bound<'py, PyAny>,
+    /// By the annotation's address: the type holding the reference keeps
+    /// the annotation alive.
+    types: AddressMap<Bound<'py, TypeObject>>,
+}
+
+impl<'py> Resolved<'py> {
     pub fn new(codec: &Bound<'py, PyAny>) -> Self {
         Self {
             codec: codec.clone(),
             types: AddressMap::default(),
-            filling: AddressMap::default(),
         }
-    }
-
-    /// Returns the [`Refs::new`] that resolves `types` as an earlier
-    /// decode of the stream, [`Refs::suspend`], did.
-    pub fn resume(codec: &Bound<'py, PyAny>, types: AddressMap<Py<TypeObject>>) -> Self {
-        let py = codec.py();
-        Self {
-            types: types
-                .into_iter()
-                .map(|(key, ty)| (key, ty.into_bound(py)))
-                .collect(),
-            ..Self::new(codec)
-        }
-    }
-
-    /// Returns the resolved types, for a later [`Refs::resume`]. Nothing is
-    /// being filled between successful decodes.
-    pub fn suspend(self) -> AddressMap<Py<TypeObject>> {
-        self.types
-            .into_iter()
-            .map(|(key, ty)| (key, ty.unbind()))
-            .collect()
-    }
-
-    /// Marks `instance` as being filled, until [`Refs::filled`].
-    pub fn fill(&mut self, instance: &Bound<'_, PyAny>) {
-        self.filling.insert(instance.as_ptr() as usize, Vec::new());
-    }
-
-    /// Returns whether `value` is being filled, recording that it must hold
-    /// `fields` once filled if so.
-    fn defer(&mut self, value: &Bound<'_, PyAny>, fields: &Arc<Fields>) -> bool {
-        self.filling
-            .get_mut(&(value.as_ptr() as usize))
-            .map(|deferred| deferred.push(fields.clone()))
-            .is_some()
-    }
-
-    /// Returns whether `instance`, now filled, holds the field types
-    /// back-references to it expected while it was being filled.
-    pub fn filled(&mut self, instance: &Bound<'_, PyAny>, checked: &mut AddressSet) -> bool {
-        let deferred = self
-            .filling
-            .remove(&(instance.as_ptr() as usize))
-            .unwrap_or_default();
-        deferred.iter().all(|fields| {
-            let mut seen = AddressSet::default();
-            let fits = fields_hold(instance, Some(fields), &mut seen, checked, self);
-            if fits {
-                checked.extend(seen);
-            }
-            fits
-        })
     }
 
     /// Returns the type of a [`Type::Ref`]'s annotation.
@@ -556,7 +547,6 @@ impl<'py> Refs<'py> {
     ///
     /// As for [`lookup`].
     pub fn resolve(&mut self, annotation: &Py<PyAny>) -> PyResult<Bound<'py, TypeObject>> {
-        // The annotation lives as long as the type holding the reference.
         let key = annotation.as_ptr() as usize;
         if let Some(ty) = self.types.get(&key) {
             return Ok(ty.clone());

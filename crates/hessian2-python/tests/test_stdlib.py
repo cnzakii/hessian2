@@ -390,6 +390,15 @@ def test_caucho_boxed_number_handles_restore_python_numbers(name, value):
         hessian2.dumps(
             HessianObject("com.caucho.hessian.io.FloatHandle", {"_value": "1"})
         ),
+        # Values past what Python holds, and text with unpaired surrogates.
+        hessian2.dumps(
+            HessianObject("com.caucho.hessian.io.FloatHandle", {"_value": 2**1100})
+        ),
+        hessian2.dumps(
+            HessianObject("java.math.BigDecimal", {"value": "1E+1000000000000000000"})
+        ),
+        hessian2.dumps(HessianObject("java.math.BigDecimal", {"value": "\ud800"})),
+        hessian2.dumps(HessianObject("java.util.UUID", {"value": "\ud800"})),
     ],
 )
 def test_invalid_values_raise_decode_error(wire: bytes) -> None:

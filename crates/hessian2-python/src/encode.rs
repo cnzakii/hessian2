@@ -1,8 +1,8 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use hessian2_core::Writer;
-use pyo3::exceptions::PyOverflowError;
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict,
@@ -15,7 +15,7 @@ use crate::builtins::{self, Builtin};
 use crate::codec::{Entry, Field, Kind, Registry, shape_hash};
 use crate::hint::{self, Base, Hint};
 use crate::object::{HessianObject, Typed};
-use crate::{EncodeError, encode_user_error, time};
+use crate::{EncodeError, encode_user_error, time, typed};
 
 /// Writes Python values as one Hessian stream, keeping the stream's class
 /// definitions and reference numbering across the values in it.
@@ -299,7 +299,16 @@ impl<'a, 'py> Encoder<'a, 'py> {
             // Checked again: a value's own code, such as `__len__`, can
             // change its answer between the two checks.
             Hint::Union(members) => {
-                match members.iter().find(|member| Self::applies(obj, member)) {
+                // A union holds at most one aware and one naive datetime hint.
+                let aware = typed::aware_datetime(obj);
+                let member = members
+                    .iter()
+                    .find(|member| {
+                        Self::applies(obj, member)
+                            && member.aware().is_none_or(|takes| Some(takes) == aware)
+                    })
+                    .or_else(|| members.iter().find(|member| Self::applies(obj, member)));
+                match member {
                     Some(member) => self.with_hint(obj, member),
                     None => self.value(obj),
                 }
@@ -525,7 +534,17 @@ impl<'a, 'py> Encoder<'a, 'py> {
                 if written == len {
                     return Err(changed());
                 }
-                this.hinted(&item?, hints.get(written))?;
+                // A set's iterator raises RuntimeError once it changes size.
+                let item = item.map_err(|error| {
+                    if obj.is_instance_of::<PySet>()
+                        && error.is_instance_of::<PyRuntimeError>(obj.py())
+                    {
+                        changed()
+                    } else {
+                        error
+                    }
+                })?;
+                this.hinted(&item, hints.get(written))?;
                 written += 1;
             }
             if written != len {
@@ -645,12 +664,19 @@ impl<'a, 'py> Encoder<'a, 'py> {
         let mut values = Vec::new();
         let started = |this: &mut Self| {
             let fields = fields()?;
-            let mut names = Vec::with_capacity(fields.len());
-            values.reserve(fields.len());
-            for (key, value) in fields.iter() {
-                names.push(field_name(&key, name)?);
-                values.push(value);
-            }
+            // Under the dict's lock: another thread may change a caller's
+            // dict, and PyO3's iterator panics on that.
+            // field_name runs no Python code, so it can run under the lock.
+            let len = fields.len();
+            let out = RefCell::new((Vec::with_capacity(len), Vec::with_capacity(len)));
+            fields.locked_for_each(|key, value| {
+                let mut out = out.borrow_mut();
+                out.0.push(field_name(&key, name)?);
+                out.1.push(value);
+                Ok(())
+            })?;
+            let names;
+            (names, values) = out.into_inner();
             let class = this.shape_class(name, names);
             Ok(this.writer.begin_object(class))
         };
@@ -964,7 +990,8 @@ impl<'a, 'py> Encoder<'a, 'py> {
     }
 }
 
-/// Returns the fields a converter's `to_fields` gives for `obj`.
+/// Returns the fields a converter's `to_fields` gives for `obj`, which may
+/// be a dict other code changes, such as the instance's `__dict__`.
 fn converter_fields<'py>(
     obj: &Bound<'py, PyAny>,
     entry: &Entry,
@@ -1163,7 +1190,8 @@ pub fn as_object(
         Kind::Tuple { fields } => each_item(obj, fields, &mut add)?,
         Kind::Enum => fields.set_item(pyo3::intern!(py, "name"), enum_name(obj)?)?,
         Kind::Converter { encode, .. } => {
-            for (key, value) in converter_fields(obj, entry, encode)?.iter() {
+            // A copy: setting items runs code, such as a key's __hash__.
+            for (key, value) in converter_fields(obj, entry, encode)?.copy()?.iter() {
                 field_name(&key, &entry.name)?;
                 fields.set_item(key, value)?;
             }

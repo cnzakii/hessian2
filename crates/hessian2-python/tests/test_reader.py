@@ -187,9 +187,9 @@ def test_reader_reference_validation_stays_bounded_across_load_calls():
     values = [reader.load(type=CheckedBox[int]) for _ in range(20)]
 
     assert values[0] is values[-1]
-    # A validation complexity bound, not a benchmark: the public getter counts
-    # field walks, independently of CPU speed and the shared value's size.
-    assert len(checks) == 1
+    # A back-reference is checked by the type its value was decoded as; the
+    # public getter would count any walk of its fields.
+    assert checks == []
 
 
 def test_reader_load_time_stays_linear_in_the_streams_class_definitions():

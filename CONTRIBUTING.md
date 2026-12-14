@@ -81,6 +81,9 @@ a bug, and distinguish peer differences from bugs in this library.
 - Prefer direct code, the standard library, and existing dependencies over
   speculative abstractions or new tooling.
 - Both crates forbid unsafe code. Do not bypass input checks for speed.
+- Iterate a dict or set the caller owns through a copy, or check it for
+  changes: another thread, or code the iteration runs, can change it, and
+  PyO3's dict iterator panics when a dict changes size.
 
 ### Docstrings and comments
 

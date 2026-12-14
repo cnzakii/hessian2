@@ -11,7 +11,7 @@ use pyo3::types::{
     PyType,
 };
 
-use crate::address::{AddressMap, AddressSet};
+use crate::address::AddressMap;
 use crate::builtins::{self, Builtin};
 use crate::codec::{Default, Entry, Field, Kind, Registry, Unknown, declared_entry};
 use crate::object::HessianObject;
@@ -80,18 +80,14 @@ impl As<'_> {
 
 /// What a [`Decoder`] keeps between calls over one stream: the reader's
 /// position and tables, the plans for its class definitions, the values
-/// numbered for back-references, and the back-reference checks already
-/// made, with the types they name kept alive so their addresses stay theirs.
+/// numbered for back-references with the types they were decoded as, and
+/// the entries annotated classes decode with.
 #[derive(Default)]
 pub struct Saved {
     reader: ReaderState,
     plans: Plans,
-    refs: Vec<Option<Py<PyAny>>>,
-    checked: AddressSet,
-    types: AddressMap<Py<TypeObject>>,
-    expected: AddressMap<Option<Py<Entry>>>,
-    /// The types earlier calls decoded their values as, by address.
-    roots: AddressMap<Py<TypeObject>>,
+    refs: Vec<Numbered<Py<PyAny>>>,
+    expected: Expected,
 }
 
 impl Saved {
@@ -102,18 +98,21 @@ impl Saved {
 
     /// Visits the Python objects kept, for an owner's `__traverse__`.
     pub fn traverse(&self, visit: &pyo3::gc::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
-        self.refs
-            .iter()
-            .flatten()
-            .try_for_each(|value| visit.call(value))?;
-        self.types
-            .values()
-            .chain(self.roots.values())
-            .try_for_each(|ty| visit.call(ty))?;
-        self.expected
-            .values()
-            .flatten()
-            .try_for_each(|entry| visit.call(entry))?;
+        for (value, decoded) in &self.refs {
+            value.iter().try_for_each(|value| visit.call(value))?;
+            // The rest of a decoded type is shared, through `Arc`s, with the
+            // type object it came from, which visits it.
+            // shortcut: once that type object is dropped from the annotation
+            // cache, a cycle through those classes back to this reader is
+            // never collected; give slots owned types if that matters.
+            if let Some(Type::Is(ty, _)) = decoded {
+                visit.call(ty)?;
+            }
+        }
+        for (ty, entry) in self.expected.values() {
+            visit.call(ty)?;
+            entry.iter().try_for_each(|entry| visit.call(entry))?;
+        }
         self.plans
             .iter()
             .flatten()
@@ -127,6 +126,16 @@ impl Saved {
     }
 }
 
+/// The entry each annotated class decodes with, if any, by the class's
+/// address, with the class kept alive so no other takes its address.
+type Expected = AddressMap<(Py<PyType>, Option<Py<Entry>>)>;
+
+/// A value numbered for back-references, `None` while it is being built
+/// from its fields, with the type its contents were decoded as: the item
+/// types of a list or dict, the types of a tuple, or the type arguments of
+/// a generic class's instance, if it was decoded with them.
+type Numbered<V> = (Option<V>, Option<Type>);
+
 /// The plan for each class definition, with the [`As::key`] it was made
 /// for. `Arc`, so a [`Saved`] can move between threads.
 type Plans = Vec<Option<(usize, Arc<Plan>)>>;
@@ -139,31 +148,21 @@ pub struct Decoder<'a, 'py> {
     registry: &'a Registry,
     unknown: Unknown,
     max_depth: usize,
-    /// Values numbered for back-references; `None` while one is being built
-    /// from its fields.
-    refs: Vec<Option<Bound<'py, PyAny>>>,
+    /// Values numbered for back-references.
+    refs: Vec<Numbered<Bound<'py, PyAny>>>,
     plans: Plans,
     /// The codec, whose `_declared` method makes entries for classes
     /// declared with `hessian2.java_class` but not registered.
     codec: &'a Bound<'py, PyAny>,
-    /// The entry each annotated class decodes with, by type address.
-    expected: AddressMap<Option<Py<Entry>>>,
+    expected: Expected,
     /// Nonzero while reading values kept only as plain data: fields a class
     /// ignores, and the fields of JDK values and enums. Objects there decode
     /// as `HessianObject`, so peer input builds no class it then discards.
     plain: usize,
     /// Where an error happened, innermost segment first, such as `.name`.
     path: Vec<String>,
-    /// The (value, type) pairs back-references were found to fit. Values
-    /// that application code, such as a post-init method, changes are not
-    /// checked again: the peer's bytes are the boundary, not the
-    /// application's own code.
-    checked: AddressSet,
     /// The types of the annotations [`Type::Ref`]s name.
-    types: typed::Refs<'py>,
-    /// The types values of the stream are decoded as, by address, for
-    /// [`Decoder::keep`].
-    roots: AddressMap<Py<TypeObject>>,
+    resolved: typed::Resolved<'py>,
     /// The index of each entry's fields by wire name, by entry address, for
     /// maps decoded as classes. Entries outlive the decoder.
     wire: AddressMap<Rc<HashMap<String, usize>>>,
@@ -197,15 +196,10 @@ fn mismatch(py: Python<'_>, ty: &Type, got: &str) -> PyErr {
     DecodeError::new_err(format!("expected {}, got {got}", ty.describe(py)))
 }
 
-/// Returns the error for an instance that does not hold the field types a
-/// back-reference to it expected while it was being filled.
-#[cold]
-#[inline(never)]
-fn unfilled_mismatch(ty: &Bound<'_, PyType>) -> PyErr {
-    DecodeError::new_err(format!(
-        "a back-reference to this {} expects other field types",
-        ty.qualname().map_or_else(|_| "?".into(), |n| n.to_string())
-    ))
+/// Returns the type an instance of `entry`'s class is decoded as with the
+/// field types `generic` gives, for later back-references to it.
+fn decoded_as(py: Python<'_>, entry: &Entry, generic: Option<&Arc<Fields>>) -> Option<Type> {
+    generic.map(|fields| Type::Is(entry.ty.clone_ref(py), Some(fields.clone())))
 }
 
 /// Returns the member of an enum entry's class named `name`.
@@ -237,6 +231,7 @@ fn enum_member<'py>(
 #[inline(never)]
 fn field_type<'t>(py: Python<'_>, field: &'t Field, generic: &'t Fields) -> PyResult<&'t Type> {
     Ok(generic
+        .types
         .get(field.attr.bind(py).to_str()?)
         .unwrap_or(&field.ty))
 }
@@ -369,9 +364,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             expected: AddressMap::default(),
             plain: 0,
             path: Vec::new(),
-            checked: AddressSet::default(),
-            types: typed::Refs::new(codec),
-            roots: AddressMap::default(),
+            resolved: typed::Resolved::new(codec),
             wire: AddressMap::default(),
             depth: 0,
         }
@@ -394,20 +387,11 @@ impl<'a, 'py> Decoder<'a, 'py> {
             refs: saved
                 .refs
                 .into_iter()
-                .map(|value| value.map(|value| value.into_bound(py)))
+                .map(|(value, decoded)| (value.map(|value| value.into_bound(py)), decoded))
                 .collect(),
-            checked: saved.checked,
-            types: typed::Refs::resume(codec, saved.types),
             expected: saved.expected,
-            roots: saved.roots,
             ..Self::new(py, input, registry, unknown, max_depth, codec)
         }
-    }
-
-    /// Keeps `ty`, which a value of the stream is decoded as, alive while
-    /// the checks against it are kept.
-    pub fn keep(&mut self, ty: &Bound<'py, TypeObject>) {
-        self.roots.insert(ty.as_ptr() as usize, ty.clone().unbind());
     }
 
     /// Returns what a later [`Decoder::resume`] continues from.
@@ -418,12 +402,9 @@ impl<'a, 'py> Decoder<'a, 'py> {
             refs: self
                 .refs
                 .into_iter()
-                .map(|value| value.map(Bound::unbind))
+                .map(|(value, decoded)| (value.map(Bound::unbind), decoded))
                 .collect(),
-            checked: self.checked,
-            types: self.types.suspend(),
             expected: self.expected,
-            roots: self.roots,
         }
     }
 
@@ -496,9 +477,17 @@ impl<'a, 'py> Decoder<'a, 'py> {
         value
     }
 
+    /// Numbers a value for back-references, decoded as `decoded`, and
+    /// returns its number.
+    fn number(&mut self, value: Option<Bound<'py, PyAny>>, decoded: Option<Type>) -> usize {
+        self.refs.push((value, decoded));
+        self.refs.len() - 1
+    }
+
     /// Returns the value back-reference `index` points to.
     fn reference(&self, index: usize) -> PyResult<Bound<'py, PyAny>> {
         self.refs[index]
+            .0
             .clone()
             .ok_or_else(|| DecodeError::new_err("reference to a value that is still being decoded"))
     }
@@ -601,7 +590,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
     fn list(&mut self, len: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
         self.enter()?;
         let list = PyList::empty(self.py);
-        self.refs.push(Some(list.clone().into_any()));
+        self.number(Some(list.clone().into_any()), None);
         let mut index = 0;
         while match len {
             Some(len) => index < len,
@@ -621,7 +610,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
     fn map(&mut self) -> PyResult<Bound<'py, PyAny>> {
         self.enter()?;
         let dict = PyDict::new(self.py);
-        self.refs.push(Some(dict.clone().into_any()));
+        self.number(Some(dict.clone().into_any()), None);
         while !self.reader.end().map_err(decode_error)? {
             let key = self.map_key()?;
             let value = match self.value() {
@@ -650,20 +639,20 @@ impl<'a, 'py> Decoder<'a, 'py> {
         // and forever on free-threaded builds, where interned strings are
         // immortal.
         let keys = || {
-            def.fields
+            def.fields()
                 .iter()
                 .map(|f| PyString::new(py, f).unbind())
                 .collect()
         };
-        let position = |name: &str| def.fields.iter().position(|f| f == name);
+        let position = |name: &str| def.fields().iter().position(|f| f == name);
         let entry = match mapped {
-            As::Registry => self.registry.by_name.get(&def.name),
+            As::Registry => self.registry.by_name.get(def.name()),
             As::Entry(entry) => Some(entry),
             As::Raw => None,
             As::Plain => self
                 .registry
                 .by_name
-                .get(&def.name)
+                .get(def.name())
                 .filter(|entry| matches!(entry.get().kind, Kind::Value(_))),
         };
         let plan = Arc::new(match entry {
@@ -671,7 +660,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
                 Kind::Class { fields, .. } | Kind::Tuple { fields } => {
                     // The common case needs neither an index nor name lookups.
                     let slots: Vec<_> = if def
-                        .fields
+                        .fields()
                         .iter()
                         .map(String::as_str)
                         .eq(fields.iter().map(|field| field.wire.as_str()))
@@ -686,7 +675,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
                             .map(|(index, field)| (field.wire.as_str(), index))
                             .collect();
                         names.sort_unstable();
-                        def.fields
+                        def.fields()
                             .iter()
                             .map(|wire| {
                                 let at = names.partition_point(|&(name, _)| name < wire.as_str());
@@ -723,7 +712,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
                     }
                     Plan::Value {
                         builtin: *builtin,
-                        class: def.name.clone(),
+                        class: def.name().to_owned(),
                         slots,
                     }
                 }
@@ -733,7 +722,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
                 },
             },
             None => Plan::Unknown {
-                name: PyString::new(py, &def.name).unbind(),
+                name: PyString::new(py, def.name()).unbind(),
                 keys: keys(),
                 raw: matches!(mapped, As::Raw | As::Plain),
             },
@@ -754,7 +743,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
         &mut self,
         class: usize,
         mapped: As<'_>,
-        fields: Option<&Fields>,
+        fields: Option<&Arc<Fields>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.enter()?;
         let plan = self.plan(class, mapped)?;
@@ -771,7 +760,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             },
             Plan::Enum { entry, name_slot } => {
                 let entry = entry.get();
-                let fields = self.reader.class(class).fields.len();
+                let fields = self.reader.class(class).fields().len();
                 self.placeholder_object(fields, &[*name_slot], |py, [name]| {
                     enum_member(py, entry, name)
                 })
@@ -781,10 +770,12 @@ impl<'a, 'py> Decoder<'a, 'py> {
                 class: name,
                 slots,
             } => {
-                let fields = self.reader.class(class).fields.len();
+                let fields = self.reader.class(class).fields().len();
                 self.placeholder_object(fields, slots, |py, values| builtin.build(py, name, values))
             }
-            Plan::Converter { entry, keys } => self.converter_object(entry.get(), Some(keys)),
+            Plan::Converter { entry, keys } => {
+                self.converter_object(entry.get(), Some(keys), fields)
+            }
             Plan::Unknown { name, keys, raw } => self.unknown_object(name, keys, *raw),
         }?;
         self.depth -= 1;
@@ -799,7 +790,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
         &mut self,
         entry: &Entry,
         fill: Fill<'_>,
-        generic: Option<&Fields>,
+        generic: Option<&Arc<Fields>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = self.py;
         let Kind::Class {
@@ -813,8 +804,8 @@ impl<'a, 'py> Decoder<'a, 'py> {
         };
         let api = builtins::api(py)?;
         let instance = new.bind(py).call1((entry.ty.bind(py),))?;
-        self.refs.push(Some(instance.clone()));
-        self.types.fill(&instance);
+        self.number(Some(instance.clone()), decoded_as(py, entry, generic));
+        let generic = generic.map(|fields| &**fields);
         let set = |name: &Py<PyString>, value: Bound<'py, PyAny>| -> PyResult<()> {
             if *bypass_setattr {
                 api.object_setattr
@@ -854,9 +845,6 @@ impl<'a, 'py> Decoder<'a, 'py> {
             let field = &fields[index];
             set(&field.attr, default(py, entry, field)?)?;
         }
-        if !self.types.filled(&instance, &mut self.checked) {
-            return Err(unfilled_mismatch(entry.ty.bind(py)));
-        }
         if let Some((name, args)) = post_init {
             instance
                 .call_method1(name.bind(py), args.bind(py))
@@ -884,14 +872,14 @@ impl<'a, 'py> Decoder<'a, 'py> {
         &mut self,
         entry: &Entry,
         fill: Fill<'_>,
-        generic: Option<&Fields>,
+        generic: Option<&Arc<Fields>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = self.py;
         let Kind::Tuple { fields } = &entry.kind else {
             unreachable!()
         };
-        let slot = self.refs.len();
-        self.refs.push(None);
+        let slot = self.number(None, decoded_as(py, entry, generic));
+        let generic = generic.map(|fields| &**fields);
         let mut values: Vec<Option<Bound<'py, PyAny>>> = (0..fields.len()).map(|_| None).collect();
         match fill {
             Fill::Object(slots, _) => {
@@ -919,7 +907,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             .tuple_new
             .bind(py)
             .call1((entry.ty.bind(py), PyTuple::new(py, items)?))?;
-        self.refs[slot] = Some(value.clone());
+        self.refs[slot].0 = Some(value.clone());
         Ok(value)
     }
 
@@ -933,8 +921,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
         slots: &[Option<usize>; N],
         build: impl FnOnce(Python<'py>, [Option<Bound<'py, PyAny>>; N]) -> PyResult<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let slot = self.refs.len();
-        self.refs.push(None);
+        let slot = self.number(None, None);
         let mut values = [const { None }; N];
         for index in 0..fields {
             let value = self.plain_value()?;
@@ -943,23 +930,24 @@ impl<'a, 'py> Decoder<'a, 'py> {
             }
         }
         let value = build(self.py, values)?;
-        self.refs[slot] = Some(value.clone());
+        self.refs[slot].0 = Some(value.clone());
         Ok(value)
     }
 
-    /// Builds a value with a `Converter`, which receives the fields as a dict.
+    /// Builds a value with a `Converter`, which receives the fields as a
+    /// dict; `generic` is the field types it is decoded with, if any.
     #[inline(never)]
     fn converter_object(
         &mut self,
         entry: &Entry,
         keys: Option<&[Py<PyString>]>,
+        generic: Option<&Arc<Fields>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = self.py;
         let Kind::Converter { decode, .. } = &entry.kind else {
             unreachable!()
         };
-        let slot = self.refs.len();
-        self.refs.push(None);
+        let slot = self.number(None, decoded_as(py, entry, generic));
         let fields = PyDict::new(py);
         match keys {
             Some(keys) => {
@@ -985,7 +973,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             .bind(py)
             .call1((fields,))
             .map_err(|error| decode_user_error(py, error))?;
-        self.refs[slot] = Some(value.clone());
+        self.refs[slot].0 = Some(value.clone());
         Ok(value)
     }
 
@@ -1018,7 +1006,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             .into_any(),
             Unknown::Dict => fields.clone().into_any(),
         };
-        self.refs.push(Some(value.clone()));
+        self.number(Some(value.clone()), None);
         for key in keys {
             fields.set_item(key.bind(py), self.value()?)?;
         }
