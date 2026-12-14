@@ -215,6 +215,13 @@ class Codec(_Codec):
             raises :class:`DecodeError`, deeper values :class:`EncodeError`.
             Each level needs stack space; raise it only on threads with a
             large stack.
+        max_colliding_keys: How many keys of one map, or items of one set,
+            may share a hash value; more raise :class:`DecodeError`. CPython
+            hashes numbers, tuples, and most objects the same in every
+            process, so a peer can send keys that all share one hash, and
+            each such key makes adding the next one slower. Strings, bytes,
+            ``None``, bools, and ints within 64 bits are not counted, as a
+            peer cannot make many share one hash. ``None`` removes the limit.
 
     Codec cannot be subclassed: the extension calls its methods to compile
     annotations into types it caches for every codec.

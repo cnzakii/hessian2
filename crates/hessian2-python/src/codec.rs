@@ -16,7 +16,7 @@ use pyo3::types::{
 
 use crate::address::AddressMap;
 use crate::builtins::Builtin;
-use crate::decode::Decoder;
+use crate::decode::{Decoder, Limits};
 use crate::encode::{self, Encoder};
 use crate::hint::{self, Hint};
 use crate::reader::Reader;
@@ -247,7 +247,7 @@ impl Registry {
 #[pyclass(name = "_Codec", module = "hessian2._core", subclass, frozen)]
 pub struct Codec {
     unknown: Unknown,
-    max_depth: usize,
+    limits: Limits,
     registry: RwLock<Option<Py<Registry>>>,
 }
 
@@ -364,11 +364,21 @@ impl Codec {
     }
 
     #[new]
-    #[pyo3(signature = (*, unknown_class = "raise", max_depth = 256))]
-    fn new(py: Python<'_>, unknown_class: &str, max_depth: usize) -> PyResult<Self> {
+    #[pyo3(signature = (*, unknown_class = "raise", max_depth = 256, max_colliding_keys = Some(16)))]
+    fn new(
+        py: Python<'_>,
+        unknown_class: &str,
+        max_depth: usize,
+        max_colliding_keys: Option<usize>,
+    ) -> PyResult<Self> {
         let unknown = Unknown::parse(unknown_class)?;
         if max_depth == 0 {
             return Err(PyValueError::new_err("max_depth must be at least 1"));
+        }
+        if max_colliding_keys == Some(0) {
+            return Err(PyValueError::new_err(
+                "max_colliding_keys must be at least 1",
+            ));
         }
         let mut registry = Registry::default();
         let object = py.get_type::<pyo3::PyAny>();
@@ -396,7 +406,10 @@ impl Codec {
         }
         let codec = Self {
             unknown,
-            max_depth,
+            limits: Limits {
+                max_depth,
+                max_colliding_keys,
+            },
             registry: RwLock::new(Some(Py::new(py, registry)?)),
         };
         Ok(codec)
@@ -405,7 +418,13 @@ impl Codec {
     /// How deeply values may nest.
     #[getter]
     fn max_depth(&self) -> usize {
-        self.max_depth
+        self.limits.max_depth
+    }
+
+    /// How many keys of one map or set may share a hash value.
+    #[getter]
+    fn max_colliding_keys(&self) -> Option<usize> {
+        self.limits.max_colliding_keys
     }
 
     /// What decoding does with an object of an unregistered class.
@@ -446,7 +465,7 @@ impl Codec {
             None => None,
         };
         let registry = this.snapshot(py)?;
-        let mut encoder = Encoder::new(py, registry.get(), this.max_depth, slf.as_any());
+        let mut encoder = Encoder::new(py, registry.get(), this.limits.max_depth, slf.as_any());
         encoder.hinted(obj, hint.as_ref().and_then(|h| h.get().0.as_ref()))?;
         Ok(PyBytes::new(py, encoder.finish()).unbind())
     }
@@ -485,7 +504,7 @@ impl Codec {
             None => None,
         };
         let registry = this.snapshot(py)?;
-        let mut encoder = Encoder::new(py, registry.get(), this.max_depth, slf.as_any());
+        let mut encoder = Encoder::new(py, registry.get(), this.limits.max_depth, slf.as_any());
         let mut count = 0;
         for value in values.try_iter()? {
             let hint = match &hints {
@@ -639,7 +658,7 @@ impl Codec {
             data.unbind(),
             this.snapshot(py)?,
             this.unknown,
-            this.max_depth,
+            this.limits,
         ))
     }
 
@@ -756,7 +775,7 @@ fn decode<'py>(
             bytes,
             registry.get(),
             unknown,
-            this.max_depth,
+            this.limits,
             slf.as_any(),
         );
         let mut index = 0;

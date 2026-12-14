@@ -41,11 +41,12 @@ No response-time or supported service-level commitment is implied.
   not total allocations or CPU time. Each level takes about 1 KiB of
   thread stack, so the default of 256 needs about 300 KiB, more than
   musl's default thread stack; increasing it increases stack usage.
-- A map key no annotation types must be one whose hash a peer cannot make
-  collide with many others, which would make decoding quadratic: a
-  string, bytes, bool, `None`, float, 64-bit int, date or time, or enum
-  member. Annotating other key types, such as `dict[UUID, str]`, accepts
-  that cost.
+- A map key no annotation types must be of a type a peer cannot send many
+  of with one hash, which would make decoding quadratic: a string, bytes,
+  bool, `None`, float, 64-bit int, date or time, or enum member. Keys of
+  annotated types, such as `dict[int, str]` or `set[UUID]`, are bounded by
+  `max_colliding_keys`: by default, at most 16 keys of one map or set,
+  other than strings, bytes, and 64-bit ints, may share a hash value. Raising it, or passing `None`, accepts quadratic time.
 - Limit message sizes before reading untrusted messages into memory. Large
   flat containers and expensive user-defined keys are not bounded by depth.
 - A shared Codec does not make user callbacks or mutable input objects

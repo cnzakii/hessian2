@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import datetime
+import enum
 import inspect
 import math
 import re
@@ -290,6 +291,96 @@ def test_explicit_key_types_accept_collision_prone_map_keys(key, annotation):
     data = hessian2.dumps({key: 1})
 
     assert same(hessian2.loads(data, type=dict[annotation, int]), {key: 1})
+
+
+# CPython hashes an int n as n mod P on 64-bit builds, the same in every
+# process, so a peer can send many keys that share one hash.
+_P = 2**61 - 1
+_SHARED_HASH = "keys of one map or set share a hash value"
+
+
+def _map(pairs: list[tuple[Any, Any]]) -> bytes:
+    """Encode a map from its entries; a dict of colliding keys would itself
+    take quadratic time to build."""
+    return b"H" + hessian2.dumps_many([x for pair in pairs for x in pair]) + b"Z"
+
+
+@pytest.mark.parametrize(
+    "annotation", [dict[int, int], set[int], frozenset[int]], ids=repr
+)
+def test_many_keys_sharing_a_hash_fail_fast(annotation) -> None:
+    # 20,000 of them took seconds: each insertion compared all before it.
+    keys = [k * _P for k in range(5, 20_005)]
+    data = (
+        _map([(key, 0) for key in keys])
+        if annotation == dict[int, int]
+        else hessian2.dumps(keys)
+    )
+
+    with pytest.raises(DecodeError, match=re.escape(f"more than 16 {_SHARED_HASH}")):
+        hessian2.loads(data, type=annotation)
+
+
+class _Flag(enum.IntFlag):
+    A = 1
+
+
+@pytest.mark.parametrize(
+    ("keys", "annotation"),
+    [
+        ([Decimal(k * _P) for k in range(1, 65)], Decimal),
+        ([uuid.UUID(int=k * _P) for k in range(1, 65)], uuid.UUID),
+        ([(k * _P,) for k in range(5, 69)], tuple[int, ...]),
+        ([2.0 ** (61 * k) for k in range(-17, 17)], None),
+    ],
+    ids=["Decimal", "UUID", "tuple", "untyped-float"],
+)
+def test_keys_of_any_type_sharing_a_hash_are_bounded(keys, annotation) -> None:
+    assert len({hash(key) for key in keys}) == 1
+    data = _map([(key, 0) for key in keys])
+    tp = None if annotation is None else dict[annotation, int]
+
+    with pytest.raises(DecodeError, match=re.escape(_SHARED_HASH)):
+        hessian2.loads(data, type=tp)
+    assert len(Codec(max_colliding_keys=None).loads(data, type=tp)) == len(keys)
+
+
+def test_max_colliding_keys_sets_how_many_keys_may_share_a_hash() -> None:
+    data = _map([(k * _P, 0) for k in range(5, 9)])
+
+    assert len(Codec(max_colliding_keys=4).loads(data, type=dict[int, int])) == 4
+    with pytest.raises(DecodeError, match=re.escape(f"more than 3 {_SHARED_HASH}")):
+        Codec(max_colliding_keys=3).loads(data, type=dict[int, int])
+    assert Codec().max_colliding_keys == 16
+    assert Codec(max_colliding_keys=None).max_colliding_keys is None
+    with pytest.raises(ValueError, match="max_colliding_keys must be at least 1"):
+        Codec(max_colliding_keys=0)
+
+
+def test_keys_a_peer_cannot_make_share_a_hash_are_not_counted() -> None:
+    # The ten 64-bit ints with hash -2, the most any hash has.
+    ints = [-(k * _P + r) for k in range(5) for r in (1, 2)]
+    assert {hash(key) for key in ints} == {-2}
+    codec = Codec(max_colliding_keys=1)
+
+    assert codec.loads(_map([(key, 0) for key in ints])) == dict.fromkeys(ints, 0)
+    assert codec.loads(hessian2.dumps(ints), type=set[int]) == set(ints)
+
+
+def test_int_subclass_keys_are_counted() -> None:
+    # An IntFlag member is made for any value, and hashes as its value.
+    data = _map([(k * _P, 0) for k in range(-4, 5)])
+
+    with pytest.raises(DecodeError, match=re.escape(f"more than 4 {_SHARED_HASH}")):
+        Codec(max_colliding_keys=4).loads(data, type=dict[_Flag, int])
+
+
+def test_equal_keys_count_once() -> None:
+    data = hessian2.dumps([Decimal(1)] * 100 + [Decimal(1 + _P)])
+
+    decoded = Codec(max_colliding_keys=2).loads(data, type=set[Decimal])
+
+    assert decoded == {Decimal(1), Decimal(1 + _P)}
 
 
 @pytest.mark.parametrize(

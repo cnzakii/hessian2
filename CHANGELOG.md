@@ -15,6 +15,8 @@ User-visible changes to hessian2 are recorded here.
 - Python: TypedDict generic bases, bare generic fields, and array type
   arguments decode as annotated; a string `TypeVar` bound means any value.
 - Python: `Instant | LocalDateTime` is accepted and picks the tag by awareness.
+- Python: Decoding refuses more than `Codec(max_colliding_keys=16)` keys of one
+  map or set sharing a hash, which a peer could send to take quadratic time.
 
 ### Changed
 

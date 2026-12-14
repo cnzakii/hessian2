@@ -365,8 +365,17 @@ import hessian2
 codec = hessian2.Codec(
     unknown_class="raise",  # "hessian_object" or "dict" for unknown names
     max_depth=256,  # Maximum nesting of objects, lists, and maps
+    max_colliding_keys=16,  # Keys of one map or set that may share a hash
 )
 ```
+
+`max_colliding_keys` bounds the keys of one map, or items of one set, that
+share a hash value; more raise `DecodeError`. CPython hashes numbers,
+tuples, and most objects the same in every process, so a peer can send keys
+that all share one hash, and adding each takes longer than the last:
+20,000 such `int` keys take seconds. Strings, bytes, `None`, bools, and ints
+within 64 bits are not counted, as a peer cannot make many share one hash.
+Pass `None` to remove the limit for trusted input.
 
 `loads`, `loads_many`, and `Reader.load` take `unknown_class=` to override
 the codec's setting for one call.
@@ -522,12 +531,13 @@ print(hessian2.as_object([account]))  # None
   datetimes; a `ZonedDateTime` keeps its zone when `zoneinfo` knows it. Java
   nanoseconds are truncated to Python microseconds.
 - An aware `time` has no Java mapping and raises `EncodeError`.
-- Without an annotation, a map key decodes only when a peer cannot make keys
-  collide, which would make building the dict take quadratic time: a `str`,
-  `bytes`, `bool`, `None`, `float`, an `int` within 64 bits, a date or time,
-  or an enum member. msgpack-python likewise allows only `str` and `bytes`
-  keys by default. Other keys, such as lists, `Decimal`, and `UUID`, need an
-  annotation, such as `dict[UUID, str]` or `dict[tuple[int, ...], str]`.
+- Without an annotation, a map key decodes only when a peer cannot send many
+  keys of its type with one hash, which would make building the dict take
+  quadratic time: a `str`, `bytes`, `bool`, `None`, `float`, an `int` within
+  64 bits, a date or time, or an enum member. msgpack-python likewise allows
+  only `str` and `bytes` keys by default. Other keys, such as lists,
+  `Decimal`, and `UUID`, need an annotation, such as `dict[UUID, str]` or
+  `dict[tuple[int, ...], str]`; `max_colliding_keys` bounds them.
 
 ## Performance
 

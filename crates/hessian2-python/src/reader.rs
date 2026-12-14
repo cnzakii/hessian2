@@ -13,7 +13,7 @@ use pyo3::types::PyBytes;
 
 use crate::DecodeError;
 use crate::codec::{Registry, Unknown};
-use crate::decode::{Decoder, Saved};
+use crate::decode::{Decoder, Limits, Saved};
 use crate::typed;
 
 /// Decodes the values of one Hessian stream in order, keeping the stream's
@@ -24,7 +24,7 @@ pub struct Reader {
     data: Py<PyBytes>,
     registry: Py<Registry>,
     unknown: Unknown,
-    max_depth: usize,
+    limits: Limits,
     /// The decoder between values; `None` once a value failed to decode,
     /// which leaves the stream position unknown.
     state: Mutex<Option<Saved>>,
@@ -38,14 +38,14 @@ impl Reader {
         data: Py<PyBytes>,
         registry: Py<Registry>,
         unknown: Unknown,
-        max_depth: usize,
+        limits: Limits,
     ) -> Self {
         Self {
             codec,
             data,
             registry,
             unknown,
-            max_depth,
+            limits,
             state: Mutex::new(Some(Saved::default())),
             offset: AtomicUsize::new(0),
         }
@@ -102,8 +102,7 @@ impl Reader {
             }
         };
         let registry = self.registry.get();
-        let mut decoder =
-            Decoder::resume(py, data, saved, registry, unknown, self.max_depth, codec);
+        let mut decoder = Decoder::resume(py, data, saved, registry, unknown, self.limits, codec);
         let value = match &ty {
             Some(ty) => decoder.typed(&ty.get().0),
             None => decoder.value(),

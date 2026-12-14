@@ -140,6 +140,31 @@ type Numbered<V> = (Option<V>, Option<Type>);
 /// for. `Arc`, so a [`Saved`] can move between threads.
 type Plans = Vec<Option<(usize, Arc<Plan>)>>;
 
+/// What a codec lets one decoding call build.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// How deeply lists, maps, and objects may nest.
+    pub max_depth: usize,
+    /// How many distinct keys of one map, or items of one set, may share a
+    /// hash value; `None` for any number.
+    pub max_colliding_keys: Option<usize>,
+}
+
+/// How many keys of one map or set have each hash value. Rust's default
+/// hasher is keyed randomly, so a peer cannot make these hashes collide.
+type KeyHashes = HashMap<isize, usize>;
+
+/// Returns whether a peer cannot send many distinct keys sharing `key`'s
+/// hash: `str` and `bytes` hash with a per-process random seed, and at most
+/// ten 64-bit ints share one hash, as CPython hashes an int modulo 2**61 - 1.
+fn hash_is_bounded(key: &Bound<'_, PyAny>) -> bool {
+    key.is_exact_instance_of::<PyString>()
+        || key.is_exact_instance_of::<PyBytes>()
+        || key.is_none()
+        || key.is_exact_instance_of::<PyBool>()
+        || (key.is_exact_instance_of::<pyo3::types::PyInt>() && key.extract::<i64>().is_ok())
+}
+
 /// Builds Python values from one Hessian stream, keeping the stream's
 /// reference numbering and class plans across the values in it.
 pub struct Decoder<'a, 'py> {
@@ -147,7 +172,7 @@ pub struct Decoder<'a, 'py> {
     reader: Reader<'a>,
     registry: &'a Registry,
     unknown: Unknown,
-    max_depth: usize,
+    limits: Limits,
     /// Values numbered for back-references.
     refs: Vec<Numbered<Bound<'py, PyAny>>>,
     plans: Plans,
@@ -349,7 +374,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
         input: &'a [u8],
         registry: &'a Registry,
         unknown: Unknown,
-        max_depth: usize,
+        limits: Limits,
         codec: &'a Bound<'py, PyAny>,
     ) -> Self {
         Self {
@@ -357,7 +382,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             reader: Reader::new(input),
             registry,
             unknown,
-            max_depth,
+            limits,
             refs: Vec::new(),
             plans: Vec::new(),
             codec,
@@ -378,7 +403,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
         saved: Saved,
         registry: &'a Registry,
         unknown: Unknown,
-        max_depth: usize,
+        limits: Limits,
         codec: &'a Bound<'py, PyAny>,
     ) -> Self {
         Self {
@@ -390,7 +415,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
                 .map(|(value, decoded)| (value.map(|value| value.into_bound(py)), decoded))
                 .collect(),
             expected: saved.expected,
-            ..Self::new(py, input, registry, unknown, max_depth, codec)
+            ..Self::new(py, input, registry, unknown, limits, codec)
         }
     }
 
@@ -530,13 +555,14 @@ impl<'a, 'py> Decoder<'a, 'py> {
             .clone()
     }
 
-    /// Decodes a map key no annotation types, one whose hash a peer cannot
-    /// make collide with many others: a dict of colliding keys takes time
-    /// quadratic in their number. Strings, bytes, dates, and enum members
-    /// hash randomly, and 64-bit ints at most eight to one value; other
-    /// keys need an annotation that names their type, as msgpack-python's
-    /// `strict_map_key` requires
-    /// (https://github.com/msgpack/msgpack-python/blob/v1.1.0/README.md).
+    /// Decodes a map key no annotation types, one of a type a peer cannot
+    /// send many of with one hash: a dict of keys sharing a hash takes time
+    /// quadratic in their number. Strings, bytes, naive dates and times,
+    /// and most enum members hash randomly; at most ten 64-bit ints, and a
+    /// few hundred floats, share one hash. Other keys need an annotation
+    /// that names their type, as msgpack-python's `strict_map_key` requires
+    /// (https://github.com/msgpack/msgpack-python/blob/v1.1.0/README.md);
+    /// [`Decoder::count`] bounds keys sharing a hash either way.
     fn map_key(&mut self) -> PyResult<Bound<'py, PyAny>> {
         let key = self.value()?;
         let py = self.py;
@@ -569,7 +595,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
 
     /// Enters one container level, failing past `max_depth`.
     fn enter(&mut self) -> PyResult<()> {
-        if self.depth >= self.max_depth {
+        if self.depth >= self.limits.max_depth {
             return Err(self.too_deep());
         }
         self.depth += 1;
@@ -581,7 +607,67 @@ impl<'a, 'py> Decoder<'a, 'py> {
     fn too_deep(&self) -> PyErr {
         DecodeError::new_err(format!(
             "values nest deeper than max_depth={} at byte {}",
-            self.max_depth,
+            self.limits.max_depth,
+            self.reader.offset()
+        ))
+    }
+
+    /// Adds an entry to a map being decoded, counting its key in `hashes`.
+    fn insert(
+        &self,
+        dict: &Bound<'py, PyDict>,
+        hashes: &mut KeyHashes,
+        key: &Bound<'py, PyAny>,
+        value: Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        let counted = self.limits.max_colliding_keys.is_some() && !hash_is_bounded(key);
+        let len = if counted { dict.len() } else { 0 };
+        dict.set_item(key, value)
+            .map_err(|error| key_error(self.py, key, error))?;
+        if counted && dict.len() > len {
+            self.count(hashes, key)?;
+        }
+        Ok(())
+    }
+
+    /// Adds an item to a set being decoded, counting it in `hashes`.
+    fn add(
+        &self,
+        set: &Bound<'py, PySet>,
+        hashes: &mut KeyHashes,
+        item: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        let counted = self.limits.max_colliding_keys.is_some() && !hash_is_bounded(item);
+        let len = if counted { set.len() } else { 0 };
+        set.add(item).map_err(|error| set_error(self.py, error))?;
+        if counted && set.len() > len {
+            self.count(hashes, item)?;
+        }
+        Ok(())
+    }
+
+    /// Counts a key just added to a map or set by its hash value, failing
+    /// once more than `max_colliding_keys` share one: adding a key compares
+    /// it with each before it that shares its hash, so `n` such keys take
+    /// time quadratic in `n`.
+    fn count(&self, hashes: &mut KeyHashes, key: &Bound<'py, PyAny>) -> PyResult<()> {
+        let Some(limit) = self.limits.max_colliding_keys else {
+            return Ok(());
+        };
+        let count = hashes.entry(key.hash()?).or_default();
+        *count += 1;
+        if *count > limit {
+            return Err(self.too_many_colliding(limit));
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn too_many_colliding(&self, limit: usize) -> PyErr {
+        DecodeError::new_err(format!(
+            "more than {limit} keys of one map or set share a hash value at byte {}, \
+             which makes decoding take quadratic time; max_colliding_keys sets the limit",
             self.reader.offset()
         ))
     }
@@ -611,14 +697,14 @@ impl<'a, 'py> Decoder<'a, 'py> {
         self.enter()?;
         let dict = PyDict::new(self.py);
         self.number(Some(dict.clone().into_any()), None);
+        let mut hashes = KeyHashes::new();
         while !self.reader.end().map_err(decode_error)? {
             let key = self.map_key()?;
             let value = match self.value() {
                 Ok(value) => value,
                 Err(error) => return Err(self.at(error, || key_segment(&key))),
             };
-            dict.set_item(&key, value)
-                .map_err(|error| key_error(self.py, &key, error))?;
+            self.insert(&dict, &mut hashes, &key, value)?;
         }
         self.depth -= 1;
         Ok(dict.into_any())
@@ -957,15 +1043,14 @@ impl<'a, 'py> Decoder<'a, 'py> {
             }
             // A map's entries, keys as plain data, as a TypedDict's are.
             None => {
+                let mut hashes = KeyHashes::new();
                 while !self.reader.end().map_err(decode_error)? {
                     self.plain += 1;
                     let key = self.map_key();
                     self.plain -= 1;
                     let key = key?;
                     let value = self.value()?;
-                    fields
-                        .set_item(&key, value)
-                        .map_err(|error| key_error(py, &key, error))?;
+                    self.insert(&fields, &mut hashes, &key, value)?;
                 }
             }
         }

@@ -349,12 +349,19 @@ impl<'py> Decoder<'_, 'py> {
         let value = match items {
             Items::List => return Ok(list.into_any()),
             Items::Tuple => list.to_tuple().into_any(),
-            Items::Set => PySet::new(py, &list)
-                .map_err(|error| set_error(py, error))?
-                .into_any(),
-            Items::FrozenSet => PyFrozenSet::new(py, &list)
-                .map_err(|error| set_error(py, error))?
-                .into_any(),
+            Items::Set | Items::FrozenSet => {
+                let set = PySet::empty(py)?;
+                let mut hashes = KeyHashes::new();
+                for item in list.iter() {
+                    self.add(&set, &mut hashes, &item)?;
+                }
+                if matches!(items, Items::Set) {
+                    set.into_any()
+                } else {
+                    // From a set, which keeps each item's hash.
+                    py.get_type::<PyFrozenSet>().call1((set,))?
+                }
+            }
         };
         self.refs[slot].0 = Some(value.clone());
         Ok(value)
@@ -411,6 +418,7 @@ impl<'py> Decoder<'_, 'py> {
             _ => None,
         };
         self.number(Some(dict.clone().into_any()), decoded);
+        let mut hashes = KeyHashes::new();
         while !self.reader.end().map_err(decode_error)? {
             let key = match ty {
                 Type::Map(key, _) if !matches!(**key, Type::Any) => self.typed(key)?,
@@ -441,8 +449,7 @@ impl<'py> Decoder<'_, 'py> {
                 Ok(value) => value,
                 Err(error) => return Err(self.at(error, || key_segment(&key))),
             };
-            dict.set_item(&key, value)
-                .map_err(|error| key_error(py, &key, error))?;
+            self.insert(&dict, &mut hashes, &key, value)?;
         }
         if let Type::Keys(keys) = ty
             && let Some(missing) = keys
