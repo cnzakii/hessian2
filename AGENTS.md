@@ -26,19 +26,16 @@ change. This file adds what an agent needs beyond them.
 
 ## Working Rules
 
-- Read the affected implementation, callers, tests, exports, stubs, and
-  configuration before editing. Update runtime exports, type stubs, and tests
-  together when the Python API changes.
-- Establish the requested outcome and its non-goals before adding files,
-  options, or abstractions.
-- Stop and ask before a change CONTRIBUTING.md says to discuss first: new
-  public API, a dependency, or a substantial design change.
-- Use `make lint`, `make test-rust`, or `make test-python` while iterating,
-  then run `make check`.
-- Report exactly which checks ran and their results. Never claim that a check
-  passed without running it.
-- Keep generated artifacts, build output, local environments, editor state,
-  reports, and personal instructions out of version control.
-
-Work is complete only after the relevant focused checks and `make check` pass,
-followed by a read-only review of the final diff.
+- Read the affected implementation, its callers, tests, exports, stubs and
+  configuration before editing. Establish the requested outcome and its
+  non-goals before adding files, options or abstractions.
+- Open an issue or ask before adding public API, a dependency or a
+  substantial design change, as CONTRIBUTING.md asks.
+- A Python contract changes in its runtime code, exports, stub, tests and
+  changelog together; a Rust contract in its code, rustdoc, tests and
+  changelog.
+- Iterate with `make lint`, `make test-rust` or `make test-python`, then run
+  `make check`. Report exactly which checks ran and their results. Never
+  claim that a check passed without running it.
+- Keep generated output, local environments, editor state, temporary
+  reports and personal instructions out of version control.

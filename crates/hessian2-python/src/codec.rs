@@ -73,6 +73,10 @@ pub enum Kind {
         /// The `__new__` that makes an instance without running the class's
         /// own code.
         new: Py<PyAny>,
+        /// The arguments to `new`, `(cls,)`, built once: a tuple per instance
+        /// makes the threads of a free-threaded build contend on the class's
+        /// reference count.
+        new_args: Py<PyTuple>,
         /// The method run after the fields are set, and its arguments: the
         /// defaults of a dataclass's `InitVar`s.
         post_init: Option<(Py<PyString>, Py<PyTuple>)>,
@@ -154,10 +158,12 @@ impl Entry {
             Kind::Class {
                 fields,
                 new,
+                new_args,
                 post_init,
                 ..
             } => {
                 visit.call(new)?;
+                visit.call(new_args)?;
                 visit_fields(fields, &visit)?;
                 if let Some((name, args)) = post_init {
                     visit.call(name)?;
@@ -668,6 +674,7 @@ impl Codec {
             .getattr(setattr)?
             .is(py.get_type::<pyo3::PyAny>().getattr(setattr)?);
         let post_init = post_init.map(|(name, args)| (name.unbind(), args.unbind()));
+        let new_args = PyTuple::new(py, [&cls])?.unbind();
         Py::new(
             py,
             Entry::new(
@@ -677,6 +684,7 @@ impl Codec {
                     fields,
                     bypass_setattr,
                     new,
+                    new_args,
                     post_init,
                 },
             ),
