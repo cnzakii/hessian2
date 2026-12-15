@@ -4,6 +4,11 @@ User-visible changes to hessian2 are recorded here.
 
 ## Unreleased
 
+### Fixed
+
+- Python: On free-threaded Python 3.14, threads decoding registered classes
+  without `type=` no longer slow each other down.
+
 ## [0.3.1] - 2026-12-14
 
 ### Fixed

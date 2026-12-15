@@ -791,13 +791,14 @@ impl<'a, 'py> Decoder<'a, 'py> {
             fields,
             bypass_setattr,
             new,
+            new_args,
             post_init,
         } = &entry.kind
         else {
             unreachable!()
         };
         let api = builtins::api(py)?;
-        let instance = new.bind(py).call1((entry.ty.bind(py),))?;
+        let instance = new.bind(py).call1(new_args.bind(py))?;
         self.number(Some(instance.clone()), decoded_as(py, entry, generic));
         let generic = generic.map(|fields| &**fields);
         let set = |name: &Py<PyString>, value: Bound<'py, PyAny>| -> PyResult<()> {
