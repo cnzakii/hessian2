@@ -9,6 +9,14 @@ User-visible changes to hessian2 are recorded here.
 - Python: On free-threaded Python 3.14, threads decoding registered classes
   without `type=` no longer slow each other down.
 
+### Changed
+
+- Python: Decoding many maps that repeat short string keys, such as a list of
+  maps, builds each key's `str` once per call.
+- Python and Rust: Long ASCII strings read and write faster.
+- Rust: `hessian2-core` depends on `simdutf8`, which `text::cesu8_to_utf8`
+  validates with, several times as fast on long non-ASCII text.
+
 ## [0.3.1] - 2026-12-14
 
 ### Fixed

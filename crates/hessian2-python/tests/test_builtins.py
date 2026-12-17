@@ -260,6 +260,20 @@ def test_keys_a_peer_cannot_make_collide_decode_without_an_annotation(
 
 
 @pytest.mark.parametrize(
+    "annotation", [None, list[dict[str, int]]], ids=["untyped", "str-keys"]
+)
+def test_maps_repeating_many_keys_decode_each_key_as_written(annotation):
+    # More keys than the decoder reuses, so reused keys collide and change.
+    keys = [f"k{n}" for n in range(1000)] + ["é", "x" * 65, "🐸", ""]
+    maps = [dict.fromkeys(keys[::step], step) for step in (1, -1, 7)]
+
+    decoded = hessian2.loads(hessian2.dumps(maps), type=annotation)
+
+    assert decoded == maps
+    assert [list(m) for m in decoded] == [list(m) for m in maps]
+
+
+@pytest.mark.parametrize(
     "key",
     [(1, 2), 2**64, Decimal("1.5"), uuid.UUID(int=5)],
     ids=["list", "BigInteger", "BigDecimal", "UUID"],

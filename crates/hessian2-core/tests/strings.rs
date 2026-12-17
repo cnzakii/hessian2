@@ -243,6 +243,21 @@ fn writer_matches_utf16_chunks_at_length_boundaries() {
 }
 
 #[test]
+fn a_non_ascii_character_is_counted_at_every_offset() {
+    for at in 0..140 {
+        let value = "x".repeat(at) + "é" + &"x".repeat(139 - at);
+
+        let mut direct = Writer::new();
+        direct.write_str(&value);
+        let mut reference = Writer::new();
+        reference.write_utf16(&value.encode_utf16().collect::<Vec<_>>());
+
+        assert_eq!(direct.as_bytes(), reference.as_bytes(), "{at}");
+        assert_eq!(text::utf16_span(value.as_bytes(), 140), Some(141), "{at}");
+    }
+}
+
+#[test]
 fn cesu8_str_matches_the_utf16_encoding() {
     for text in samples() {
         let mut out = Vec::new();
@@ -272,11 +287,13 @@ fn cesu8_to_utf8_joins_surrogate_pairs_and_borrows_utf8() {
 
 #[test]
 fn surrogates_are_found_at_every_offset_and_hangul_is_not_one() {
-    for at in 0..130 {
-        let mut bytes = "한".repeat(50).into_bytes();
-        assert!(!text::contains_surrogate(&bytes));
-        bytes.splice(at..at, cesu("🐸"));
-        assert!(text::contains_surrogate(&bytes), "{at}");
+    for filler in ["한".repeat(50), "x".repeat(150)] {
+        for at in 0..150 {
+            let mut bytes = filler.clone().into_bytes();
+            assert!(!text::contains_surrogate(&bytes));
+            bytes.splice(at..at, cesu("🐸"));
+            assert!(text::contains_surrogate(&bytes), "{filler:.1} {at}");
+        }
     }
     assert!(!text::contains_surrogate(&[0xED]));
     assert!(!text::contains_surrogate(&[]));

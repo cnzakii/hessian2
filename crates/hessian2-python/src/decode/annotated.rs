@@ -17,8 +17,30 @@ impl<'py> Decoder<'_, 'py> {
             Type::Ref(annotation) => return self.typed_ref(annotation),
             _ => {}
         }
-        let py = self.py;
+        let token = self.reader.next_token().map_err(decode_error)?;
+        self.typed_token(token, ty)
+    }
+
+    /// Decodes a map key as an instance of `ty`, as [`Decoder::typed`], but
+    /// a string may reuse the `str` of an equal key read before.
+    fn typed_key(&mut self, ty: &Type) -> PyResult<Bound<'py, PyAny>> {
+        if matches!(ty, Type::Any | Type::Ref(_)) {
+            return self.typed(ty);
+        }
         match self.reader.next_token().map_err(decode_error)? {
+            Token::String(bytes) => {
+                let value = self.key_string(&bytes)?;
+                self.instance(ty, value)
+            }
+            token => self.typed_token(token, ty),
+        }
+    }
+
+    /// Decodes the value `token` starts as an instance of `ty`, which is
+    /// neither [`Type::Any`] nor a [`Type::Ref`].
+    fn typed_token(&mut self, token: Token<'_>, ty: &Type) -> PyResult<Bound<'py, PyAny>> {
+        let py = self.py;
+        match token {
             Token::Ref(index) => self.typed_reference(index, ty),
             Token::Null if ty.allows_null() => Ok(py.None().into_bound(py)),
             Token::List { len, .. } => {
@@ -413,7 +435,7 @@ impl<'py> Decoder<'_, 'py> {
         self.number(Some(dict.clone().into_any()), decoded);
         while !self.reader.end().map_err(decode_error)? {
             let key = match ty {
-                Type::Map(key, _) if !matches!(**key, Type::Any) => self.typed(key)?,
+                Type::Map(key, _) if !matches!(**key, Type::Any) => self.typed_key(key)?,
                 // A TypedDict declares str keys only; any other is plain data.
                 Type::Keys(..) => {
                     self.plain += 1;
