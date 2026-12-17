@@ -681,7 +681,7 @@ size raises `EncodeError`.
 
 ## Development and community
 
-- [Contributing and release guide](CONTRIBUTING.md)
+- [Contributing guide](CONTRIBUTING.md) and [release guide](RELEASING.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)

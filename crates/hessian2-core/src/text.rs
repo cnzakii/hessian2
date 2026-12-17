@@ -22,6 +22,30 @@ fn word_units(word: u64) -> (usize, bool) {
     )
 }
 
+/// Returns whether `bytes` are ASCII.
+#[inline]
+fn is_ascii(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 {
+        bytes.is_ascii()
+    } else {
+        blocks_are_ascii(bytes)
+    }
+}
+
+/// Returns whether `bytes` are ASCII. The compiler turns this branch-free
+/// loop into SIMD instructions, which it cannot do for `<[u8]>::is_ascii`.
+// Kept out of its callers: inlined, it slowed reading short strings, which
+// never reach it.
+#[cold]
+#[inline(never)]
+fn blocks_are_ascii(bytes: &[u8]) -> bool {
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    blocks
+        .iter()
+        .all(|block| block.iter().fold(0, |acc, &byte| acc | byte) < 0x80)
+        && rest.is_ascii()
+}
+
 #[inline]
 fn byte_units(byte: u8) -> usize {
     usize::from(byte & 0xC0 != 0x80) + usize::from(byte >= 0xF0)
@@ -45,8 +69,8 @@ fn sequence_len(lead: u8) -> usize {
 /// is out of reach, following the chunked counting in `str_indices`
 /// (<https://github.com/cessen/str_indices>).
 pub fn utf16_span(bytes: &[u8], units: usize) -> Option<usize> {
-    // In ASCII every byte is one unit; `is_ascii` checks a word at a time.
-    if bytes.get(..units).is_some_and(<[u8]>::is_ascii) {
+    // In ASCII every byte is one unit.
+    if bytes.get(..units).is_some_and(is_ascii) {
         return Some(units);
     }
     let mut pos = 0;
@@ -94,7 +118,7 @@ pub(crate) struct Prefix {
 pub(crate) fn utf16_prefix(text: &str, limit: usize) -> Prefix {
     let bytes = text.as_bytes();
     let head = &bytes[..bytes.len().min(limit)];
-    if head.is_ascii() {
+    if is_ascii(head) {
         return Prefix {
             len: head.len(),
             units: head.len(),
@@ -162,6 +186,20 @@ pub fn push_cesu8_str(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&bytes[start..]);
 }
 
+/// Returns whether `bytes` hold an `ED`, with SIMD instructions as
+/// [`blocks_are_ascii`] does, which `<[u8]>::contains` lacks.
+#[cold]
+#[inline(never)]
+fn blocks_contain_ed(bytes: &[u8]) -> bool {
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    blocks.iter().any(|block| {
+        block
+            .iter()
+            .fold(0, |found, &byte| found | u8::from(byte == 0xED))
+            != 0
+    }) || rest.contains(&0xED)
+}
+
 /// Returns whether `bytes` hold the three-byte form of a surrogate, which
 /// valid UTF-8 never does and Java writes for supplementary characters.
 pub fn contains_surrogate(bytes: &[u8]) -> bool {
@@ -171,7 +209,12 @@ pub fn contains_surrogate(bytes: &[u8]) -> bool {
     let Some(seconds) = bytes.get(1..) else {
         return false;
     };
-    bytes.contains(&0xED)
+    let has_lead = if bytes.len() < 64 {
+        bytes.contains(&0xED)
+    } else {
+        blocks_contain_ed(bytes)
+    };
+    has_lead
         && bytes
             .chunks(64)
             .zip(seconds.chunks(64))
@@ -209,25 +252,21 @@ fn surrogate_pair(bytes: &[u8]) -> Option<char> {
 /// Returns `None` for malformed input and for unpaired surrogates, which
 /// Rust text cannot hold.
 pub fn cesu8_to_utf8(bytes: &[u8]) -> Option<Cow<'_, str>> {
-    if bytes.is_empty() {
-        return Some(Cow::Borrowed(""));
+    // `simdutf8` validates with SIMD instructions; `compat` stops at the
+    // first surrogate pair.
+    if let Ok(text) = simdutf8::compat::from_utf8(bytes) {
+        return Some(Cow::Borrowed(text));
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(bytes.len());
     let mut rest = bytes;
     // Each pass copies the valid UTF-8 up to the next surrogate pair, as the
-    // standard validator finds it, then joins the pairs found there.
+    // standard validator finds it, then joins the pairs found there. Calling
+    // `simdutf8` once per pair is slower, as pairs are often close.
     while let Some(chunk) = rest.utf8_chunks().next() {
+        out.push_str(chunk.valid());
         if chunk.invalid().is_empty() {
-            if rest.len() == bytes.len() {
-                return Some(Cow::Borrowed(chunk.valid()));
-            }
-            out.push_str(chunk.valid());
             break;
         }
-        if out.is_empty() {
-            out.reserve(bytes.len());
-        }
-        out.push_str(chunk.valid());
         rest = &rest[chunk.valid().len()..];
         // Supplementary characters often come in runs, as in emoji.
         let start = rest.len();

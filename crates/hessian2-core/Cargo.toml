@@ -13,3 +13,4 @@ keywords = ["hessian", "hessian2", "serialization", "binary"]
 categories = ["encoding"]
 
 [dependencies]
+simdutf8 = "0.1.5"

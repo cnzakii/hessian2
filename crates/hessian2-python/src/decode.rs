@@ -168,6 +168,61 @@ pub struct Decoder<'a, 'py> {
     /// maps decoded as classes. Entries outlive the decoder.
     wire: AddressMap<Rc<HashMap<String, usize>>>,
     depth: usize,
+    keys: Keys,
+}
+
+/// The `str`s of recent short ASCII map keys, so the keys a list of maps
+/// repeats are built and hashed once per call. Direct-mapped: a key
+/// replaces the one in its slot, so keys that collide only miss.
+///
+/// orjson and msgspec cache keys alike, but process-wide. One cache per
+/// call needs no lock on free-threaded Python, and comparing the bytes
+/// means no input can return a key it does not hold.
+#[derive(Default)]
+struct Keys {
+    slots: Vec<Option<Py<PyString>>>,
+    /// Keys read before the slots are made: a call with a few keys, such as
+    /// one small map, gains less than making them costs.
+    early: usize,
+}
+
+impl Keys {
+    const SLOTS: usize = 256;
+    const MAX_LEN: usize = 64;
+    const EARLY: usize = 32;
+
+    /// Returns the `str` of `bytes`, or `None` for a key not cached.
+    fn get<'py>(&mut self, py: Python<'py>, bytes: &[u8]) -> Option<Bound<'py, PyString>> {
+        if bytes.len() > Self::MAX_LEN || !bytes.is_ascii() {
+            return None;
+        }
+        if self.slots.is_empty() {
+            self.early += 1;
+            if self.early <= Self::EARLY {
+                return None;
+            }
+            self.slots.resize_with(Self::SLOTS, || None);
+        }
+        // FxHash's mixing (https://github.com/rust-lang/rustc-hash); the top
+        // bits pick the slot.
+        let hash = bytes.chunks(8).fold(bytes.len() as u64, |hash, chunk| {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x517c_c1b7_2722_0a95)
+        });
+        let slot = &mut self.slots[(hash >> 56) as usize];
+        if let Some(key) = slot
+            && key
+                .bind(py)
+                .to_str()
+                .is_ok_and(|key| key.as_bytes() == bytes)
+        {
+            return Some(key.bind(py).clone());
+        }
+        let key = PyString::from_bytes(py, bytes).ok()?;
+        *slot = Some(key.clone().unbind());
+        Some(key)
+    }
 }
 
 /// Returns the value for a field an object lacks: the field's default, or
@@ -368,6 +423,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
             resolved: typed::Resolved::new(codec),
             wire: AddressMap::default(),
             depth: 0,
+            keys: Keys::default(),
         }
     }
 
@@ -446,7 +502,13 @@ impl<'a, 'py> Decoder<'a, 'py> {
     /// Raises `DecodeError` for malformed input or a value this codec cannot
     /// map, and propagates errors raised by registered classes' code.
     pub fn value(&mut self) -> PyResult<Bound<'py, PyAny>> {
-        match self.reader.next_token().map_err(decode_error)? {
+        let token = self.reader.next_token().map_err(decode_error)?;
+        self.token_value(token)
+    }
+
+    /// Decodes the value `token` starts.
+    fn token_value(&mut self, token: Token<'a>) -> PyResult<Bound<'py, PyAny>> {
+        match token {
             Token::List { len, .. } => self.list(len),
             Token::Map { .. } => self.map(),
             Token::Object { class } => {
@@ -459,6 +521,25 @@ impl<'a, 'py> Decoder<'a, 'py> {
             }
             Token::Ref(index) => self.reference(index),
             token => scalar(self.py, token),
+        }
+    }
+
+    /// Decodes the next value as a map key: as [`Decoder::value`], but a
+    /// string may reuse the `str` of an equal key read before.
+    fn key_value(&mut self) -> PyResult<Bound<'py, PyAny>> {
+        match self.reader.next_token().map_err(decode_error)? {
+            Token::String(bytes) => self.key_string(&bytes),
+            token => self.token_value(token),
+        }
+    }
+
+    /// Returns the `str` of a map key's string bytes.
+    // Out of line, as `scalar` is.
+    #[inline(never)]
+    fn key_string(&mut self, bytes: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+        match self.keys.get(self.py, bytes) {
+            Some(key) => Ok(key.into_any()),
+            None => string(self.py, bytes),
         }
     }
 
@@ -492,7 +573,10 @@ impl<'a, 'py> Decoder<'a, 'py> {
     fn map_field(&mut self, fields: &[Field], entry: &Entry) -> PyResult<Option<usize>> {
         let index = self.wire_index(fields, entry);
         while !self.reader.end().map_err(decode_error)? {
-            let key = self.plain_value()?;
+            self.plain += 1;
+            let key = self.key_value();
+            self.plain -= 1;
+            let key = key?;
             let found = key
                 .cast::<PyString>()
                 .ok()
@@ -532,7 +616,7 @@ impl<'a, 'py> Decoder<'a, 'py> {
     /// `strict_map_key` requires
     /// (https://github.com/msgpack/msgpack-python/blob/v1.1.0/README.md).
     fn map_key(&mut self) -> PyResult<Bound<'py, PyAny>> {
-        let key = self.value()?;
+        let key = self.key_value()?;
         let py = self.py;
         let fits = if key.is_exact_instance_of::<pyo3::types::PyInt>() {
             key.extract::<i64>().is_ok()
