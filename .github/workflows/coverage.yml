@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable action
       - run: uv sync --locked
       - name: Measure Python package coverage
@@ -35,7 +35,7 @@ jobs:
           --cov-report=term-missing --cov-report=xml:target/coverage/python.xml
           --cov-report=html:target/coverage/python-html
       - name: Upload Python coverage to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           use_oidc: true
           files: target/coverage/python.xml
@@ -69,7 +69,7 @@ jobs:
           cargo llvm-cov -p hessian2-core --locked --html
           cargo llvm-cov report -p hessian2-core --lcov --output-path target/coverage/rust.lcov
       - name: Upload Rust core coverage to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           use_oidc: true
           files: target/coverage/rust.lcov
